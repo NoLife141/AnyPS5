@@ -1,2 +1,0 @@
-kyty_shim_rt_corpus	KYTY_RT_CORPUS_DIR names no folder with a manifest.txt, skipped
-kyty_shim_hot_write_watch	skipped, asynchronous userfaultfd write protection is unavailable

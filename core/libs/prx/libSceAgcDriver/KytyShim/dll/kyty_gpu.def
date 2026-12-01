@@ -1,3 +1,0 @@
-LIBRARY kyty_gpu.prx
-EXPORTS
-    KytyDllCreate

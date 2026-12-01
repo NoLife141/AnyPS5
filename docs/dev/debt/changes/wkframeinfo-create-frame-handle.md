@@ -1,3 +1,0 @@
-# libSceNKWebKit
-
-## remove `WKFrameInfoCreateFrameHandleRef`

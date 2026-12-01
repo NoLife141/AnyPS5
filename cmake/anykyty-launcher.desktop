@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AnyKyty Launcher
+Comment=Manage AnyKyty titles and shader preparation
+Exec=anykyty-launcher
+Icon=anykyty-launcher
+Terminal=false
+Categories=Game;
