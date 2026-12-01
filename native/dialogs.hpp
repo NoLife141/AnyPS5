@@ -9,6 +9,7 @@ class QWidget;
 namespace launcher {
 
 std::optional<Game> editGameDialog(QWidget* parent, const Game* game, const QString& managedDirectory);
-std::optional<Runtime> editRuntimeDialog(QWidget* parent, const Runtime& runtime, const QString& profileDirectory);
+std::optional<bool> editLauncherDialog(QWidget* parent, const QString& profileDirectory, bool checkForUpdates);
+std::optional<Runtime> editRuntimeDialog(QWidget* parent, const Runtime& runtime);
 
 } // namespace launcher

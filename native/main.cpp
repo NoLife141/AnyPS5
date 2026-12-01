@@ -1,4 +1,7 @@
+#include "components.hpp"
 #include "ipc.hpp"
+#include "launcher_version.hpp"
+#include "version_check.hpp"
 #include "window.hpp"
 
 #include <QApplication>
@@ -12,6 +15,7 @@
 #include <QMessageBox>
 #include <QPalette>
 #include <QStyleHints>
+#include <QUrl>
 
 #include <stdexcept>
 
@@ -50,7 +54,9 @@ void appearance(QApplication& app)
         app.setStyleSheet(QString::fromUtf8(style.readAll()));
 }
 
-void nativeCaption(QMainWindow& window)
+} // namespace
+
+void launcher::nativeCaption(QWidget& window)
 {
 #ifdef Q_OS_WIN
     // Keep the system frame and caption buttons in the launcher's palette on Windows 11.
@@ -72,19 +78,20 @@ void nativeCaption(QMainWindow& window)
 #endif
 }
 
-} // namespace
-
 int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
     app.setApplicationName("Launcher");
     app.setApplicationDisplayName("Launcher");
+    app.setApplicationVersion(QString::fromLatin1(launcher::build::version));
     app.setOrganizationName("AnyKyty");
     app.setDesktopFileName("anykyty-launcher");
     QCommandLineParser parser;
     parser.setApplicationDescription("Native AnyKyty launcher.");
     parser.addHelpOption();
+    parser.addVersionOption();
     parser.addOption({"data-dir", "Use a separate local launcher profile and agent endpoint.", "path"});
+    parser.addOption({"version-url", "Check a loopback HTTP address for a test version.", "url"});
     parser.process(app);
     appearance(app);
     try {
@@ -99,7 +106,12 @@ int main(int argc, char** argv)
         }
         launcher::Window window(directory);
         window.show();
-        nativeCaption(window);
+        launcher::nativeCaption(window);
+        if (window.versionCheckEnabled()) {
+            const auto mockVersion = parser.isSet("version-url");
+            const auto versionUrl = mockVersion ? parser.value("version-url") : QString::fromLatin1(launcher::build::updateVersionUrl);
+            launcher::checkVersion(window, QUrl(versionUrl, QUrl::StrictMode), mockVersion);
+        }
         return app.exec();
     } catch (const std::exception& error) {
         QMessageBox::critical(nullptr, "Unable to open launcher", QString::fromUtf8(error.what()));

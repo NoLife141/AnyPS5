@@ -22,6 +22,8 @@ AnyKyty takes a PS5 game you dumped yourself and turns it into a program your PC
 
 The native Windows and Linux launcher manages your game library, prepares runtimes, and reports shader precook progress. In **Runtime setup**, choose your AnyKyty checkout or existing tools. Use **Add a game** to point the launcher at your local game files. **Upstream** lets you clone a branch, with `AnyKyty` selected by default.
 
+In **Launcher setup**, you can open the active profile folder or turn off **Check for updates at startup**. The launcher compares its build version with the raw [VERSION](https://raw.githubusercontent.com/simnJS/AnyPS5/launcher/VERSION) file.
+
 ## Build and run
 
 Use CMake 3.28+, Ninja, a C++20 compiler, and Qt 6.4+ with Core, Gui, Widgets, and Network. On Windows, use an x64 Visual Studio developer shell and a Qt kit built with `-static -static-runtime`. Add `-DCMAKE_PREFIX_PATH=<Qt kit>` to the first command when Qt is outside CMake’s search path.

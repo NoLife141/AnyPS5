@@ -273,18 +273,15 @@ std::optional<Game> editGameDialog(QWidget* parent, const Game* current, const Q
     return {};
 }
 
-std::optional<Runtime> editRuntimeDialog(QWidget* parent, const Runtime& current, const QString& profileDirectory)
+std::optional<bool> editLauncherDialog(QWidget* parent, const QString& profileDirectory, bool checkForUpdates)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle("Runtime setup");
-    dialog.resize(698, 440);
+    dialog.setWindowTitle("Launcher setup");
     auto* body = new QVBoxLayout(&dialog);
     body->setContentsMargins(18, 16, 18, 15);
-    body->addWidget(text("Runtime setup", "heading"));
-    body->addWidget(text("Choose an AnyKyty checkout or set paths to existing tools.", "muted", true));
+    body->setSpacing(10);
     auto* form = new QFormLayout;
-    form->setVerticalSpacing(9);
-    body->addLayout(form, 1);
+    body->addLayout(form);
     auto* profileRow = new QWidget;
     auto* profileLayout = new QHBoxLayout(profileRow);
     profileLayout->setContentsMargins(0, 0, 0, 0);
@@ -302,13 +299,38 @@ std::optional<Runtime> editRuntimeDialog(QWidget* parent, const Runtime& current
         if (!QFileInfo(profileDirectory).isDir() || !QDesktopServices::openUrl(QUrl::fromLocalFile(profileDirectory)))
             QMessageBox::warning(&dialog, "Launcher profile", "Could not open the launcher profile folder.");
     });
+    form->addRow("Launcher profile", profileRow);
+    auto* updates = new QCheckBox("Check for updates at startup");
+    updates->setObjectName("checkForUpdates");
+    updates->setChecked(checkForUpdates);
+    body->addWidget(updates);
+    auto* buttons = controls(dialog);
+    body->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    dialog.resize(565, dialog.sizeHint().height());
+    if (dialog.exec() != QDialog::Accepted)
+        return {};
+    return updates->isChecked();
+}
+
+std::optional<Runtime> editRuntimeDialog(QWidget* parent, const Runtime& current)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Runtime setup");
+    dialog.resize(698, 440);
+    auto* body = new QVBoxLayout(&dialog);
+    body->setContentsMargins(18, 16, 18, 15);
+    body->addWidget(text("Runtime setup", "heading"));
+    body->addWidget(text("Choose an AnyKyty checkout or set paths to existing tools.", "muted", true));
+    auto* form = new QFormLayout;
+    form->setVerticalSpacing(9);
+    body->addLayout(form, 1);
     auto* checkout = new PathField(current.checkout, Kind::Folder);
     auto* build = new PathField(current.buildDir, Kind::Folder);
     auto* relinker = new PathField(current.relinker);
     auto* libraries = new PathField(current.libraries, Kind::Folder);
     auto* cooker = new PathField(current.cooker);
     auto* toolPaths = lines(current.toolPaths, "CMake, compiler or Ninja bin folders, one per line", 74);
-    form->addRow("Launcher profile", profileRow);
     form->addRow("Git checkout", checkout);
     form->addRow("Build folder", build);
     form->addRow("Relinker", relinker);

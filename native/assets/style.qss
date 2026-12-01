@@ -5,6 +5,8 @@ QFrame#top { background: #111116; border-bottom: 1px solid #27272F; }
 QFrame#topIdentity { border-right: 1px solid #27272F; }
 QFrame#rail { background: #111116; border-right: 1px solid #27272F; }
 QFrame#card { background: #18181F; border: 1px solid #27272F; border-radius: 8px; }
+QDialog#updateNotice { background: #18181F; }
+QFrame#updateFooter { background: #111116; border-top: 1px solid #27272F; }
 QFrame#heroCaption[contrast="true"] { background: rgba(9, 9, 11, 215); border-radius: 6px; }
 QWidget#brand { font-size: 17px; font-weight: 600; }
 QLabel#heading { font-size: 25px; font-weight: 650; }
@@ -39,11 +41,11 @@ QPushButton#repositoryLink { background: transparent; border: 1px solid transpar
 QPushButton#repositoryLink:hover { background: #22222B; }
 QPushButton#repositoryLink:pressed { background: #18181F; }
 QPushButton#repositoryLink:focus { border-color: #818CF8; }
-QPushButton#railButton, QPushButton#runtimeSetup { background: transparent; border: 1px solid transparent; text-align: left; }
-QPushButton#runtimeSetup { padding-left: 0; }
-QPushButton#railButton:hover, QPushButton#runtimeSetup:hover { background: #22222B; }
+QPushButton#railButton, QPushButton#runtimeSetup, QPushButton#launcherSetup { background: transparent; border: 1px solid transparent; text-align: left; }
+QPushButton#runtimeSetup, QPushButton#launcherSetup { padding-left: 0; }
+QPushButton#railButton:hover, QPushButton#runtimeSetup:hover, QPushButton#launcherSetup:hover { background: #22222B; }
 QPushButton#railButton:checked { background: #22222B; color: #818CF8; }
-QPushButton#railButton:focus, QPushButton#runtimeSetup:focus { border-color: #818CF8; }
+QPushButton#railButton:focus, QPushButton#runtimeSetup:focus, QPushButton#launcherSetup:focus { border-color: #818CF8; }
 QMenu { background: #18181F; border: 1px solid #27272F; padding: 4px; }
 QMenu::item { padding: 6px 21px 6px 24px; }
 QMenu::item:selected { background: #22222B; color: #818CF8; }

@@ -55,6 +55,7 @@ namespace {
 constexpr int identityRole = Qt::UserRole;
 constexpr int artRole = Qt::UserRole + 1;
 constexpr int readyRole = Qt::UserRole + 2;
+constexpr auto versionCheckSetting = "check_for_updates";
 
 class LauncherBrand : public QWidget
 {
@@ -559,6 +560,7 @@ struct Window::Impl
         side->addWidget(addGame);
         runtimeSetup = action("Runtime setup…", [this] { configureRuntime(); }, "runtimeSetup");
         side->addWidget(runtimeSetup);
+        side->addWidget(action("Launcher setup…", [this] { configureLauncher(); }, "launcherSetup"));
         canvas->setFocus(Qt::OtherFocusReason);
     }
 
@@ -1012,7 +1014,7 @@ struct Window::Impl
     void configureRuntime()
     {
         requireIdle();
-        auto change = editRuntimeDialog(&owner, library.runtime, library.directory);
+        auto change = editRuntimeDialog(&owner, library.runtime);
         if (!change)
             return;
         if (change->checkout != library.runtime.checkout)
@@ -1023,6 +1025,17 @@ struct Window::Impl
         renderGame();
         if (!library.runtime.checkout.isEmpty())
             checkUpstream(false, false);
+    }
+
+    void configureLauncher()
+    {
+        const auto enabled = editLauncherDialog(&owner, library.directory, owner.versionCheckEnabled());
+        if (!enabled.has_value())
+            return;
+        prefs.setValue(versionCheckSetting, *enabled);
+        prefs.sync();
+        if (prefs.status() != QSettings::NoError)
+            throw std::runtime_error("Could not save launcher setup.");
     }
 
     void endArchive()
@@ -1338,6 +1351,11 @@ struct Window::Impl
 
 Window::Window(const QString& directory) : impl_(std::make_unique<Impl>(*this, directory)) {}
 Window::~Window() = default;
+
+bool Window::versionCheckEnabled() const
+{
+    return impl_->prefs.value(versionCheckSetting, true).toBool();
+}
 
 void Window::closeEvent(QCloseEvent* event)
 {

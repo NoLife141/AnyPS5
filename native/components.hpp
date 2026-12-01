@@ -8,6 +8,8 @@
 
 namespace launcher {
 
+void nativeCaption(QWidget& window);
+
 inline QLabel* text(const QString& content = {}, const QString& role = {}, bool wrap = false)
 {
     auto* label = new QLabel(content);

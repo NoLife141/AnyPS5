@@ -1,5 +1,20 @@
 cmake_minimum_required(VERSION 3.28)
-project(AnyKytyLauncher VERSION 0.1.0 LANGUAGES C CXX)
+
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" launcher_version)
+string(STRIP "${launcher_version}" launcher_version)
+if(NOT launcher_version MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
+    message(FATAL_ERROR "VERSION must contain exactly three numeric components, for example 0.1.0.")
+endif()
+project(AnyKytyLauncher VERSION "${launcher_version}" LANGUAGES C CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+
+set(ANYKYTY_UPDATE_VERSION_URL "https://raw.githubusercontent.com/simnJS/AnyPS5/launcher/VERSION"
+    CACHE STRING "HTTPS URL of the launcher VERSION file")
+if(NOT ANYKYTY_UPDATE_VERSION_URL STREQUAL "" AND
+   NOT ANYKYTY_UPDATE_VERSION_URL MATCHES "^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?(/[A-Za-z0-9._~%/+@-]*)?$")
+    message(FATAL_ERROR "ANYKYTY_UPDATE_VERSION_URL must be empty or a literal HTTPS URL without credentials, a query or a fragment.")
+endif()
+configure_file(cmake/launcher_version.hpp.in generated/launcher_version.hpp @ONLY)
 
 include(GNUInstallDirs)
 set(CMAKE_CXX_STANDARD 20)
@@ -26,11 +41,13 @@ add_executable(anykyty-launcher WIN32
     native/window.cpp
     native/jobs.cpp
     native/telemetry.cpp
+    native/version_check.cpp
     native/dialogs.cpp
     native/core.cpp
     native/ipc.cpp
     native/resources.qrc
 )
+target_include_directories(anykyty-launcher PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(anykyty-launcher PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
 
 add_executable(anykyty-agent native/agent.cpp native/ipc.cpp)

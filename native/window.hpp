@@ -12,6 +12,8 @@ public:
     explicit Window(const QString& directory);
     ~Window() override;
 
+    bool versionCheckEnabled() const;
+
 protected:
     void closeEvent(QCloseEvent* event) override;
 

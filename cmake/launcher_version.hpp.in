@@ -1,0 +1,8 @@
+#pragma once
+
+namespace launcher::build {
+
+inline constexpr char version[] = "@PROJECT_VERSION@";
+inline constexpr char updateVersionUrl[] = "@ANYKYTY_UPDATE_VERSION_URL@";
+
+} // namespace launcher::build
