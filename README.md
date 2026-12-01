@@ -24,6 +24,10 @@ The native Windows and Linux launcher manages your game library, prepares runtim
 
 In **Launcher setup**, you can open the active profile folder or turn off **Check for updates at startup**. The launcher compares its build version with the raw [VERSION](https://raw.githubusercontent.com/simnJS/AnyPS5/launcher/VERSION) file.
 
+<p><img src="docs/images/launcher-library.png" alt="AnyKyty Launcher library with the three demo games" width="680"></p>
+
+<p><img src="docs/images/launcher-shaders.png" alt="Shader preparation for Night Circuit with sample precook activity" width="680"></p>
+
 ## Build and run
 
 Use CMake 3.28+, Ninja, a C++20 compiler, and Qt 6.4+ with Core, Gui, Widgets, and Network. On Windows, use an x64 Visual Studio developer shell and a Qt kit built with `-static -static-runtime`. Add `-DCMAKE_PREFIX_PATH=<Qt kit>` to the first command when Qt is outside CMake’s search path.
