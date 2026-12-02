@@ -1050,6 +1050,21 @@ const char* CheckTableReach(GraphicContext& graphics, uint64_t address, bool at_
 		if (!ReadsPattern(reader.Words(bytes), (first - address) / sizeof(uint32_t)) || !IsResident(scheduler, buffers, bitmap, first)) {
 			return "a block bound for a reach read from a table does not hold its guest memory";
 		}
+		if (!at_end) {
+			constexpr uint32_t TableStride = 32;
+			constexpr uint32_t DescriptorOffset = 4;
+			constexpr uint32_t TargetRecords = (256u << 20u) / sizeof(uint32_t) + 1u;
+			vsharp(header + DescriptorOffset, first, sizeof(uint32_t), TargetRecords);
+			module.info.info.dma_record_reach.clear();
+			module.info.info.dma_bounded = true;
+			module.info.info.dma_record_tables.push_back({0, TableStride, DescriptorOffset});
+			resources.buffers.push_back({.dwords = {static_cast<uint32_t>(header),
+			                                      static_cast<uint32_t>(header >> 32u) | (TableStride << 16u), 1u, 0u},
+			                             .dword_count = 4});
+			if (!renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}) || mirror->AnyRequested(tables + block, block)) {
+				return "a large finite table target expanded the dispatch outside its mapped range";
+			}
+		}
 		return nullptr;
 	};
 	const auto* failure = verify();

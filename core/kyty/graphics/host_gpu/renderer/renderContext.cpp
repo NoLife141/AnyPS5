@@ -1000,7 +1000,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 				if (descriptor.Base48() == 0 || descriptor.NumRecords() == 0) {
 					continue;
 				}
-				if (descriptor.GetSize() > MaxBufferBytes) {
+				if (descriptor.NumRecords() == UINT32_MAX && descriptor.GetSize() > MaxBufferBytes) {
 					return failed(BdaFullSyncReason::RecordTableLimit);
 				}
 				add(descriptor.Base48(), descriptor.GetSize());
