@@ -10,6 +10,7 @@
 namespace Libs::Graphics {
 
 struct DescriptorPoolOversizeTestAccess {
+	static vk::DescriptorPool CurrentPool(const DescriptorHeap& heap) { return heap.m_current_pool.pool; }
 	static size_t OneShots(const DescriptorHeap& heap) { return heap.m_one_shot_pools.size(); }
 	static uint64_t LastOneShotTick(const DescriptorHeap& heap) { return heap.m_one_shot_pools.back().second; }
 #if defined(ANYPS5_KYTY)
@@ -110,20 +111,30 @@ bool CheckCompletedPoolReuse(GraphicContext& graphics) {
 	{
 		MasterSemaphore master(graphics);
 		DescriptorHeap heap(graphics, master);
-		for (unsigned i = 0; i < 8; ++i) {
+		const auto signal = [&](uint64_t tick) {
+			const vk::SemaphoreSignalInfo signal_info {.semaphore = master.Handle(), .value = tick};
+			if (graphics.device.signalSemaphore(&signal_info) != vk::Result::eSuccess) {
+				std::fputs("kyty_shim_descriptor_pool_oversize: FAILED to signal test timeline\n", stderr);
+				std::exit(EXIT_FAILURE);
+			}
+		};
+		if (!heap.Commit(layout)) passed = false;
+		const auto first_pool = DescriptorPoolOversizeTestAccess::CurrentPool(heap);
+		const auto initial = MemoryTelemetry::live_objects<vk::DescriptorPool>.load();
+		signal(master.NextTick());
+		master.Refresh();
+		for (unsigned i = 1; i < 8; ++i) {
 			if (!heap.Commit(layout)) passed = false;
 		}
-		const vk::SemaphoreSignalInfo completed {.semaphore = master.Handle(), .value = master.NextTick()};
-		if (graphics.device.signalSemaphore(&completed) != vk::Result::eSuccess) passed = false;
-		master.Refresh();
 		const auto before = MemoryTelemetry::live_objects<vk::DescriptorPool>.load();
+		passed = passed && before == initial + 1 && DescriptorPoolOversizeTestAccess::CurrentPool(heap) != first_pool;
+		signal(master.NextTick());
 		if (!heap.Commit(layout)) passed = false;
 		const auto after = MemoryTelemetry::live_objects<vk::DescriptorPool>.load();
 		std::printf("completed_pool_reuse live_before=%llu live_after=%llu\n",
 		            static_cast<unsigned long long>(before), static_cast<unsigned long long>(after));
-		passed = passed && before == after;
-		const vk::SemaphoreSignalInfo finish {.semaphore = master.Handle(), .value = master.CurrentTick()};
-		if (graphics.device.signalSemaphore(&finish) != vk::Result::eSuccess) passed = false;
+		passed = passed && before == after && DescriptorPoolOversizeTestAccess::CurrentPool(heap) == first_pool;
+		signal(master.CurrentTick());
 	}
 	graphics.device.destroyDescriptorSetLayout(layout, nullptr);
 	return passed;
