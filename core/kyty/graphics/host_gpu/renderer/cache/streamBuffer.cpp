@@ -143,6 +143,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 			     spilled_size);
 		}
 	};
+	const float buffer_priority =
+	    (category == MemoryTelemetry::Kind::Stream || category == MemoryTelemetry::Kind::Tiling) ? 1.0f
+	    : device_usage                                                                           ? 0.6f
+	                                                                                             : 0.2f;
+	allocation_info.priority = graphics.memory_priority_ext_enabled ? buffer_priority : 0.0f;
 	const auto try_host_spill = [&](VkBuffer* buffer, VmaAllocation* allocation,
 	                                VmaAllocationInfo* info) {
 		VmaAllocationCreateInfo spill_info = allocation_info;
@@ -152,6 +157,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		spill_info.requiredFlags           = 0;
 		spill_info.preferredFlags          = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 		spill_info.pool                    = VK_NULL_HANDLE;
+		spill_info.priority                = graphics.memory_priority_ext_enabled ? 0.2f : 0.0f;
 		auto spill_result = static_cast<vk::Result>(vmaCreateBuffer(
 		    graphics.spill_allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &spill_info,
 		    buffer, allocation, info));
@@ -236,6 +242,29 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		if (result == vk::Result::eSuccess) {
 			m_allocator = graphics.spill_allocator;
 			log_spill(size);
+		}
+	}
+	if (result == vk::Result::eErrorOutOfDeviceMemory || result == vk::Result::eErrorOutOfHostMemory) {
+		LOGF("Buffer allocation failed with %s: size=%" PRIu64 ", memory_usage=%u; trimming recycled images and retrying\n",
+		     vk::to_string(result).c_str(), size, static_cast<unsigned>(usage));
+		graphics.TrimRecycledImages();
+		allocation_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+		result = static_cast<vk::Result>(
+		    vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+		                    &native_buffer, &m_allocation, &allocation_result));
+		m_allocator = graphics.allocator;
+		if (result != vk::Result::eSuccess && graphics.spill_allocator != nullptr) {
+			VmaAllocationCreateInfo spill_info = allocation_info;
+			spill_info.requiredFlags           = 0;
+			spill_info.pool                    = VK_NULL_HANDLE;
+			if (usage == MemoryUsage::DeviceLocal) spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			result = static_cast<vk::Result>(
+			    vmaCreateBuffer(graphics.spill_allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &spill_info,
+			                    &native_buffer, &m_allocation, &allocation_result));
+			if (result == vk::Result::eSuccess) {
+				m_allocator = graphics.spill_allocator;
+				log_spill(size);
+			}
 		}
 	}
 	if (result != vk::Result::eSuccess) {

@@ -168,6 +168,7 @@ inline constexpr uint32_t RuntimeBufferStride    = BufferStrideMask;
 inline constexpr uint32_t StructuredBufferBounds = 1u << 21u;
 inline constexpr uint32_t ExactBufferBounds      = 1u << 22u;
 inline constexpr uint32_t RuntimeBufferFormat    = 1u << 23u;
+inline constexpr uint32_t RuntimeBufferAddressing = 1u << 24u;
 inline constexpr uint32_t RuntimeTableMapping    = UINT32_MAX;
 inline constexpr uint32_t RuntimeImageBank       = UINT32_MAX - 1u;
 inline constexpr uint32_t ImageBankArmMask       = 0xffu;
@@ -177,6 +178,8 @@ inline constexpr uint32_t RuntimeTableBinding    = 0u;
 inline constexpr uint32_t ImageBankSrgb8         = 1u << 8u;
 inline constexpr uint32_t ImageBankSrgb88        = 1u << 9u;
 inline constexpr uint32_t ImageBankSkipDegamma   = 1u << 10u;
+inline constexpr uint32_t ImageBankSwizzleShift  = 12u;
+inline constexpr uint32_t ImageBankMipViews      = 16u;
 [[nodiscard]] constexpr bool HasRuntimeStride(uint32_t packed_stride) {
 	return (packed_stride & BufferStrideMask) == RuntimeBufferStride;
 }
@@ -190,6 +193,27 @@ struct BufferWriteSpan {
 	bool     per_invocation = false;
 
 	auto operator<=>(const BufferWriteSpan&) const = default;
+};
+
+struct BufferReachAffine {
+	uint32_t                constant = 0;
+	std::array<uint32_t, 3> local {};
+	std::array<uint32_t, 3> group {};
+	std::array<uint32_t, 3> global {};
+	std::array<uint32_t, 2> user {};
+
+	auto operator<=>(const BufferReachAffine&) const = default;
+};
+
+struct BufferReachTerm {
+	static constexpr uint32_t NoUserData = UINT32_MAX;
+
+	BufferReachAffine       index;
+	BufferReachAffine       bytes;
+	std::array<uint32_t, 2> user_registers {NoUserData, NoUserData};
+	uint32_t                width = 0;
+
+	auto operator<=>(const BufferReachTerm&) const = default;
 };
 
 struct BufferResource {
@@ -217,6 +241,7 @@ struct BufferResource {
 	bool                   indirect_write_table  = false;
 	uint32_t               indirect_table_offset = 0;
 	std::vector<BufferWriteSpan> proven_writes;
+	std::vector<BufferReachTerm> reach;
 
 	bool operator==(const BufferResource& other) const = default;
 };
@@ -462,10 +487,14 @@ inline constexpr uint32_t FirstImageBinding           = 1u;
 inline constexpr uint32_t FirstComparisonImageBinding = 22u;
 inline constexpr uint32_t FirstStorageImageBinding    = 29u;
 inline constexpr uint32_t ImageBindingCount           = 50u;
-inline constexpr uint32_t ImageHeapSet                = 1u;
-inline constexpr uint32_t ImageHeapReadsBinding       = 1u;
-inline constexpr uint32_t ImageHeapCapacity           = 65536u;
-inline constexpr uint32_t ImageHeapKindShift          = 20u;
+inline constexpr uint32_t ImageHeapSet                     = 1u;
+inline constexpr uint32_t ImageHeapReadsBinding            = 1u;
+inline constexpr uint32_t ImageHeapCapacity                = 262144u;
+inline constexpr uint32_t MinImageHeapCapacity             = 4096u;
+inline constexpr uint32_t DefaultFallbackImageHeapCapacity = 65536u;
+inline constexpr uint32_t ImageHeapKindShift               = 20u;
+inline constexpr uint32_t ImageTableEntryLimit             = 1u << 19u;
+static_assert(ImageTableEntryLimit >= ImageHeapCapacity && ImageTableEntryLimit <= (1u << ImageHeapKindShift));
 
 enum class DescriptorBindingKind : uint32_t {
 	Buffers  = 0u,
@@ -501,8 +530,10 @@ struct PushData {
 	static constexpr uint32_t NoStart    = UINT32_MAX;
 	std::array<uint32_t, DwordCount> dwords {};
 
+	static constexpr uint32_t AncillaryDrawDword = MeshDrawDwordCount;
+	static constexpr uint32_t DrawDwordCount = AncillaryDrawDword + 1;
 	static constexpr uint32_t VertexWindow = DwordCount + 1;
-	static constexpr uint32_t PixelStart = MeshDrawDwordCount + (DwordCount - MeshDrawDwordCount) / 2;
+	static constexpr uint32_t PixelStart = DrawDwordCount + (DwordCount - DrawDwordCount) / 2;
 
 	[[nodiscard]] static constexpr uint32_t GraphicsStageCursor(ShaderType stage) {
 		switch (stage) {
@@ -514,8 +545,8 @@ struct PushData {
 		}
 	}
 
-	[[nodiscard]] static constexpr uint32_t GraphicsDrawDwords(bool mesh, bool object_id) {
-		return mesh ? MeshDrawDwordCount : static_cast<uint32_t>(object_id);
+	[[nodiscard]] static constexpr uint32_t GraphicsDrawDwords(bool mesh, bool object_id, bool ancillary) {
+		return ancillary ? DrawDwordCount : mesh ? MeshDrawDwordCount : static_cast<uint32_t>(object_id);
 	}
 
 	[[nodiscard]] static constexpr bool CanFit(uint32_t start, uint32_t size) {
@@ -523,7 +554,7 @@ struct PushData {
 	}
 	[[nodiscard]] static constexpr uint32_t StartFor(uint32_t cursor, uint32_t size) {
 		if (cursor == VertexWindow) {
-			return size != 0 && size <= PixelStart - MeshDrawDwordCount ? MeshDrawDwordCount : NoStart;
+			return size != 0 && size <= PixelStart - DrawDwordCount ? DrawDwordCount : NoStart;
 		}
 		return CanFit(cursor, size) ? cursor : NoStart;
 	}
@@ -531,6 +562,27 @@ struct PushData {
 
 static_assert(sizeof(PushData) == 128);
 constexpr uint32_t NativePushConstantSize = sizeof(PushData);
+
+constexpr uint64_t ExecMaskedWrite             = uint64_t {1} << 61u;
+constexpr uint32_t DispatchExtentAddressMarker = UINT32_MAX;
+constexpr uint32_t DispatchExtentAddressDword  = 3u;
+constexpr uint32_t DispatchExtentDwords        = 5u;
+[[nodiscard]] constexpr uint32_t DispatchExtentWord(uint32_t threads) {
+	return threads == 0u ? 0u : ~threads;
+}
+constexpr void WriteDispatchExtent(uint32_t* words, const uint32_t (&threads)[3], uint64_t readable_address) {
+	for (uint32_t axis = 0; axis < 3u; ++axis) words[axis] = DispatchExtentWord(threads[axis]);
+	words[DispatchExtentAddressDword]      = static_cast<uint32_t>(readable_address);
+	words[DispatchExtentAddressDword + 1u] = static_cast<uint32_t>(readable_address >> 32u);
+}
+constexpr void WriteDispatchExtentAddress(uint32_t* words, uint64_t extent_address) {
+	words[0]                               = DispatchExtentAddressMarker;
+	words[1]                               = 0u;
+	words[2]                               = 0u;
+	words[DispatchExtentAddressDword]      = static_cast<uint32_t>(extent_address);
+	words[DispatchExtentAddressDword + 1u] = static_cast<uint32_t>(extent_address >> 32u);
+}
+[[nodiscard]] bool IsDispatchBoundTest(Value value);
 
 [[nodiscard]] constexpr uint32_t NativeBinding(ShaderType stage, DescriptorBindingKind kind) {
 	const uint32_t group = stage == ShaderType::Pixel                    ? 1u
@@ -586,7 +638,7 @@ DescriptorBindingForImage(const ImageResource& image) {
 			return std::nullopt;
 		}
 	} else if (image.resource_class == ImageResourceClass::Storage) {
-		if (image.atomic && !NarrowImageAtomic(image)) {
+		if (image.atomic) {
 			if (image.numeric_class != Prospero::TextureNumericClass::Uint) {
 				return std::nullopt;
 			}
@@ -672,6 +724,7 @@ struct Bindings {
 	uint32_t memory_offset_dword = 0;
 	uint32_t table_block_dwords  = 0;
 	uint32_t clip_plane_dwords   = 0;
+	uint32_t draw_word_count     = 0;
 	uint32_t mip_stats_count = 0;
 	uint32_t stride_count = 0;
 	uint32_t format_count = 0;
@@ -696,7 +749,8 @@ struct Bindings {
 	[[nodiscard]] uint32_t RuntimeTableDword() const { return TableBlockDword() + table_block_dwords; }
 	[[nodiscard]] uint32_t ClipPlaneDword() const { return RuntimeTableDword() + runtime_table_count; }
 	[[nodiscard]] bool     UsesRuntimeTables() const { return runtime_table_count != 0u; }
-	[[nodiscard]] uint32_t ShaderDataDwords() const { return ClipPlaneDword() + clip_plane_dwords; }
+	[[nodiscard]] uint32_t DrawWordDword() const { return ClipPlaneDword() + clip_plane_dwords; }
+	[[nodiscard]] uint32_t ShaderDataDwords() const { return DrawWordDword() + draw_word_count; }
 	[[nodiscard]] bool UsesPushData() const {
 		return push_data_start_dword != PushData::NoStart;
 	}

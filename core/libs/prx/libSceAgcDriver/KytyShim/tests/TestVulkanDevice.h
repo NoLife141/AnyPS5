@@ -41,6 +41,7 @@ struct TestVulkanDevice {
 	vk::detail::DynamicLoader loader;
 	Libs::Graphics::GraphicContext graphics;
 	bool acceleration_storage = false;
+	bool host_pointer_import = true;
 
 	const char* Initialize(bool require_tiling = false, bool sparse = false, bool report_budget = false, bool measure_acceleration_storage = false, bool markers = false) {
 		if (!loader.success()) {
@@ -99,10 +100,14 @@ private:
 		vk::PhysicalDeviceVulkan11Properties properties11 {.pNext = &limits};
 		vk::PhysicalDeviceProperties2 properties {.pNext = &properties11};
 		physical.getProperties2(&properties);
+		const uint32_t pool_limit =
+		    limits.maxUpdateAfterBindDescriptorsInAllPools > 1u ? limits.maxUpdateAfterBindDescriptorsInAllPools - 1u : 0u;
+		const uint32_t stage_limit =
+		    limits.maxPerStageUpdateAfterBindResources > 1u ? limits.maxPerStageUpdateAfterBindResources - 1u : 0u;
 		if (properties.properties.apiVersion < Libs::Graphics::VULKAN_TARGET_API_VERSION ||
 		    std::min({limits.maxDescriptorSetUpdateAfterBindSampledImages,
-		              limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
-		              limits.maxPerStageUpdateAfterBindResources}) < Libs::Graphics::ShaderRecompiler::IR::ImageHeapCapacity) {
+		              limits.maxPerStageDescriptorUpdateAfterBindSampledImages, stage_limit, pool_limit}) <
+		        Libs::Graphics::ShaderRecompiler::IR::MinImageHeapCapacity) {
 			return false;
 		}
 		const auto families = physical.getQueueFamilyProperties();
@@ -231,7 +236,7 @@ private:
 			if (graphics.buffer_marker_enabled) enabled_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
 			if (graphics.checkpoints_enabled) enabled_extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 		}
-		const bool host_memory = has_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+		const bool host_memory = host_pointer_import && has_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 		const bool budget = (report_budget || measure_acceleration_storage) && has_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 		if (budget) enabled_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 		acceleration_storage = structures.accelerationStructure;
@@ -248,6 +253,14 @@ private:
 			robustness.pNext = &layouts;
 		}
 		if (host_memory) enabled_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#ifdef __linux__
+		if (const char* value = std::getenv("KYTY_HOST_IMPORT_DMA_BUF"); sparse && value != nullptr && std::string_view(value) == "1" &&
+		    has_extension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) && has_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+			enabled_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+			enabled_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+			graphics.external_memory_dma_buf_enabled = true;
+		}
+#endif
 		bool disable_internal_cache = false;
 		if (features13.pipelineCreationCacheControl && has_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
 		    has_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
@@ -283,6 +296,10 @@ private:
 		graphics.physical_device = physical;
 		graphics.runtime_descriptor_arrays = features12.runtimeDescriptorArray && features12.descriptorBindingVariableDescriptorCount &&
 		                                     core_features.shaderSampledImageArrayDynamicIndexing;
+		graphics.image_heap_descriptor_indexing = features12.runtimeDescriptorArray == VK_TRUE &&
+		                                          features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+		                                          features12.descriptorBindingPartiallyBound == VK_TRUE &&
+		                                          features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE;
 		graphics.memory_budget_ext_enabled = budget;
 		graphics.maintenance4_enabled = features13.maintenance4 == VK_TRUE;
 		graphics.pipeline_cache_lookup_enabled = features13.pipelineCreationCacheControl == VK_TRUE;

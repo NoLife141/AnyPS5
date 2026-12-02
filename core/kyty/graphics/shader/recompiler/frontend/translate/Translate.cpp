@@ -332,7 +332,7 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 				value = IR::U32(ir.Emit(IR::ValueOpcode::DppUpdateU32, {value, old, ir.GetExec()},
 				                        DppFlags(operand)));
 			} else {
-				value = ir.Select(ir.GetExec(), value, old);
+				value = IR::U32(ir.Emit(IR::ValueOpcode::SelectU32, {ir.GetExec(), value, old}, IR::ExecMaskedWrite));
 			}
 			ir.SetVectorReg(reg, value);
 			break;
@@ -812,52 +812,6 @@ bool IsCodeTableLoad(const CFG::Graph& cfg, uint32_t pc) {
 	return std::ranges::find(cfg.code_table_load_pcs, pc) != cfg.code_table_load_pcs.end();
 }
 
-const EmbeddedFetchLoad* FindEmbeddedFetchLoad(const EmbeddedFetchPlan* plan, uint32_t pc) {
-	if (plan == nullptr) {
-		return nullptr;
-	}
-	const auto found = std::ranges::find(plan->loads, pc, &EmbeddedFetchLoad::pc);
-	return found != plan->loads.end() ? &*found : nullptr;
-}
-
-int ResolveEmbeddedFetchResource(const ShaderVertexInputInfo& input,
-                                 const EmbeddedFetchLoad&     load) {
-	if (load.attrib_id >= 0 && load.attrib_id < input.resources_num &&
-	    input.resources_dst[load.attrib_id].attr_id == load.attrib_id) {
-		return load.attrib_id;
-	}
-	for (int index = 0; index < input.resources_num; index++) {
-		const auto& destination = input.resources_dst[index];
-		if (destination.attr_id == load.attrib_id &&
-		    load.components <= static_cast<uint32_t>(std::max(destination.registers_num, 1))) {
-			return index;
-		}
-	}
-	for (int index = 0; index < input.resources_num; index++) {
-		if (input.resources_dst[index].attr_id == load.attrib_id) {
-			return index;
-		}
-	}
-	return -1;
-}
-
-bool IsBufferDwordLoad(Decoder::Opcode opcode) {
-	switch (opcode) {
-		case Decoder::Opcode::BUFFER_LOAD_DWORD:
-		case Decoder::Opcode::BUFFER_LOAD_DWORDX2:
-		case Decoder::Opcode::BUFFER_LOAD_DWORDX3:
-		case Decoder::Opcode::BUFFER_LOAD_DWORDX4:
-		case Decoder::Opcode::BUFFER_LOAD_FORMAT_X:
-		case Decoder::Opcode::BUFFER_LOAD_FORMAT_XY:
-		case Decoder::Opcode::BUFFER_LOAD_FORMAT_XYZ:
-		case Decoder::Opcode::BUFFER_LOAD_FORMAT_XYZW:
-		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_X:
-		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_XY:
-		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_XYZ:
-		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_XYZW: return true;
-		default: return false;
-	}
-}
 
 void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_t& vector_limit) {
 	const auto include_vector = [&](const Decoder::Operand& operand, uint32_t count = 1u) {
@@ -1002,10 +956,6 @@ void ValidateTranslateOptions(const TranslateOptions& options) {
 	if (options.wave_size != 32u && options.wave_size != 64u) {
 		EXIT("shader translation requires wave32 or wave64, got %u", options.wave_size);
 	}
-	if (options.embedded_fetch != nullptr && options.stage != ShaderType::Vertex &&
-	    options.stage != ShaderType::Local) {
-		EXIT("embedded fetch requires a vertex or local shader");
-	}
 }
 
 }
@@ -1048,10 +998,6 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			     static_cast<uint32_t>(options.stage));
 	}
 	result.dispatcher_fallback = cfg.irreducible || cfg.unsupported;
-	if (options.embedded_fetch != nullptr) {
-		result.info.vertex_offset_sgpr   = options.embedded_fetch->vertex_offset_sgpr;
-		result.info.instance_offset_sgpr = options.embedded_fetch->instance_offset_sgpr;
-	}
 
 	LaneSpills lane_spills;
 	lane_spills.fill({UINT32_MAX, 0u});
@@ -1168,8 +1114,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                                  IR::U32(IR::Value(total_threads)));
 			}
 		}
-		if (options.stage == ShaderType::Compute &&
-		    options.input_info.compute->dispatch_thread_dimensions) {
+		if (options.stage == ShaderType::Compute) {
 			for (uint32_t axis = 0; axis < 3u; axis++) {
 				const auto extent = IR::U32(entry_ir.Emit(
 				    IR::ValueOpcode::GetDispatchThreadExtent, {IR::Value(axis)}));
@@ -1455,18 +1400,19 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                      IR::U32(IR::Value(options.wave_size << 12u)));
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3),
 			                      entry_ir.BitwiseOr(active_lane_count(), IR::U32(IR::Value(1u << 28u))));
-			const auto& offsets = options.input_info.vertex->indirect_offsets;
-			const auto  index   = [&](uint8_t slot, IR::StageInputKind kind,
-			                          IR::StageInputKind base_kind) {
-				if (!options.input_info.vertex->indirect_draw) {
-					return builtin(kind);
-				}
+			const auto& offsets  = options.input_info.vertex->indirect_offsets;
+			const auto  flags    = IR::U32(entry_ir.Emit(IR::ValueOpcode::GetDrawWord,
+			                                             {IR::Value(ShaderDrawWords::Flags)}));
+			const auto  indirect = entry_ir.INotEqual(
+			    entry_ir.BitwiseAnd(flags, IR::U32(IR::Value(ShaderDrawWords::Indirect))), IR::U32(IR::Value(0u)));
+			const auto  index    = [&](uint8_t slot, IR::StageInputKind kind,
+			                           IR::StageInputKind base_kind) {
 				const auto base = builtin(base_kind);
 				if (slot < options.user_data_count) {
-					entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(options.user_data_base + slot),
-					                      base);
+					const auto reg = static_cast<IR::ScalarReg>(options.user_data_base + slot);
+					entry_ir.SetScalarReg(reg, entry_ir.Select(indirect, base, entry_ir.GetUserData(reg)));
 				}
-				return entry_ir.ISub(builtin(kind), base);
+				return entry_ir.ISub(builtin(kind), entry_ir.Select(indirect, base, IR::U32(IR::Value(0u))));
 			};
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
 			                      index(offsets.vertex, IR::StageInputKind::VertexIndex,
@@ -1485,21 +1431,6 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
-				continue;
-			}
-			const auto* embedded = FindEmbeddedFetchLoad(options.embedded_fetch, instruction.pc);
-			if (embedded != nullptr && IsBufferDwordLoad(instruction.opcode) &&
-			    instruction.data_dwords == embedded->components &&
-			    instruction.dst.kind == Decoder::OperandKind::Vgpr) {
-				const auto resource =
-				    ResolveEmbeddedFetchResource(*options.input_info.vertex, *embedded);
-				if (resource < 0 || resource >= options.input_info.vertex->resources_num) {
-					EXIT("embedded vertex fetch at 0x%08x has no resource for attribute %d",
-					     instruction.pc, embedded->attrib_id);
-				}
-				translator.TranslateEmbeddedFetch(instruction, static_cast<uint32_t>(resource),
-				                                  embedded->components,
-				                                  options.input_info.vertex->resources[resource]);
 				continue;
 			}
 			const auto literal = std::ranges::lower_bound(decoded.runtime_literals, instruction.pc, {},

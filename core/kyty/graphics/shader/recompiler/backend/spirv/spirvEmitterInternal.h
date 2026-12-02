@@ -196,12 +196,42 @@ struct EmitterState {
 		uint32_t structured = 0;
 		uint32_t raw = 0;
 		uint32_t relaxed = 0;
+		uint32_t swizzle = 0;
+		uint32_t index_stride = 0;
+		uint32_t add_tid = 0;
+		uint32_t swizzle_shift = 0;
+		uint32_t swizzle_mask = 0;
+		std::array<uint32_t, 2> lane {};
 		struct Records { uint32_t last, available; };
 		std::map<std::pair<uint32_t, uint32_t>, Records> records;
 		std::map<std::pair<uint32_t, uint64_t>, uint32_t> offsets;
 		std::array<uint32_t, 4> elements {};
 	};
 	std::vector<BufferBounds>                       memory_bounds;
+	std::vector<uint32_t>                           memory_formats;
+	struct LiveFormat {
+		uint32_t format = 0;
+		uint32_t geometry = 0;
+		uint32_t known_format = 0;
+		uint32_t bytes = 0;
+		uint32_t unknown = 0;
+		uint32_t last_byte = 0;
+		uint32_t count = 0;
+		uint32_t step = 0;
+		uint32_t base_mask = 0;
+		uint32_t load_width = 0;
+		uint32_t store_width = 0;
+		uint32_t is_uint = 0;
+		uint32_t is_sint = 0;
+		uint32_t integer = 0;
+		std::array<uint32_t, 4> offset {};
+		std::array<uint32_t, 4> entry {};
+		std::array<uint32_t, 4> denom {};
+		std::array<uint32_t, 4> inv {};
+		std::array<uint32_t, 4> convert {};
+		std::array<uint32_t, 4> constant {};
+	};
+	std::vector<LiveFormat>                         live_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
 	std::array<uint32_t, 4>                          mirror_metadata {};
 	uint32_t                                         deferred_host_accesses = 0;
@@ -218,6 +248,13 @@ struct EmitterState {
 	uint64_t                                         block_epoch             = 0;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
+	uint32_t                                         indirect_format_table = 0;
+	uint32_t                                         buffer_component_function = 0;
+	uint32_t                                         formatted_element_function = 0;
+	uint32_t                                         live_format_table = 0;
+	uint32_t                                         live_buffer_component_function = 0;
+	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
+	uint32_t                                         formatted_store_fields = 0;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;
 	uint32_t                                         bvh_intersect_function  = 0;
 	uint32_t                                         bvh_triangle_function   = 0;
@@ -558,6 +595,7 @@ uint32_t EmitPackedUnormBlend(EmitterState& state, const ShaderPackedBlend& blen
 #endif
 uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32_t index = 0);
 uint32_t MeshPrimitivePointer(EmitterState& state);
+void     EmitMeshLayerStore(EmitterState& state, uint32_t layer);
 
 DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
 
@@ -581,6 +619,7 @@ inline constexpr auto EmitAddU32 = EmitNative<spv::OpIAdd, IR::Type::U32, uint32
 uint32_t EmitBinaryU32(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32_t rhs);
 
 uint32_t EmitShaderDataDwordLoad(EmitterState& state, uint32_t dword_index);
+uint32_t EmitDrawWord(EmitterState& state, uint32_t word);
 uint32_t EmitPushDataLoad(EmitterState& state, uint32_t index);
 
 uint32_t StorageBufferPackedStride(const EmitterState& state, const IR::MemoryInfo& mem);
@@ -590,6 +629,7 @@ Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::
 uint32_t SharedIndirectBufferResource(const EmitterState& state, uint32_t resource);
 
 void EmitMemoryBindings(EmitterState& state);
+void PrepareLiveFormatBindings(EmitterState& state);
 
 uint32_t LdsDwordCount(const EmitterState& state);
 void EnsureLdsStorage(EmitterState& state);
@@ -618,6 +658,7 @@ uint32_t EmitRecordTableIndex(EmitterState& state, uint32_t key, uint32_t elemen
                               uint32_t mapping_offset, uint32_t search_iterations);
 bool IsRecordTableSource(const EmitterState& state, uint32_t source);
 bool IsImageTableArraySource(const EmitterState& state, uint32_t source);
+bool IsDirectHeapImage(const EmitterState& state, const IR::ImageResource& image);
 uint32_t EmitImageTableHeapKey(EmitterState& state, uint32_t source, uint32_t key);
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset);
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,
@@ -661,9 +702,7 @@ uint32_t EncodePackedColorComponent(EmitterState& state, const Format::BufferFor
 spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode);
 
 uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
-                             uint32_t scope);
-
-void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+                             uint32_t scope, uint32_t semantics);
 
 uint32_t EmitFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,
                                     bool max_value);
@@ -723,7 +762,6 @@ void DeclareMirrorMetadata(EmitterState& state);
 void StoreMirrorMetadata(EmitterState& state);
 void FlushDeferredCounts(EmitterState& state);
 uint32_t EmitGuestHostAddress(EmitterState& state, uint32_t offset, uint32_t size, uint32_t extent, bool in_page);
-void DefineGetBdaPointer(EmitterState& state);
 void DefineBdaLoads(EmitterState& state);
 uint32_t RayStatsEnabled(EmitterState& state);
 void EmitGuestRayCount(EmitterState& state, uint32_t count);
@@ -888,11 +926,15 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 		state.builder.AddFunction(spv::OpStore, pointer, desired(old));
 		return old;
 	}
+	const bool workgroup_lds =
+	    kind == IR::ResourceKind::Lds && state.lds_storage_class == spv::StorageClassWorkgroup;
 	const auto scope = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
-	const auto load_semantics =
-	    kind == IR::ResourceKind::Lds && state.lds_storage_class == spv::StorageClassWorkgroup
-	        ? spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask
-	        : spv::MemorySemanticsMaskNone;
+	const auto equal_semantics =
+	    workgroup_lds ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
+	                  : spv::MemorySemanticsMaskNone;
+	const auto unequal_semantics =
+	    workgroup_lds ? spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask
+	                  : spv::MemorySemanticsMaskNone;
 	const auto preheader = state.builder.AllocateId();
 	const auto header    = state.builder.AllocateId();
 	const auto cont      = state.builder.AllocateId();
@@ -902,17 +944,24 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 	const auto exchanged = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpBranch, preheader);
 	EmitLabel(state, preheader);
-	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), initial, pointer,
-	                          ConstantU32(state, scope), ConstantU32(state, load_semantics));
+	if (workgroup_lds) {
+		state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), initial, pointer,
+		                          ConstantU32(state, scope),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone),
+		                          ConstantU32(state, 0));
+	} else {
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), initial, pointer,
+		                          ConstantU32(state, scope),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+	}
 	state.builder.AddFunction(spv::OpBranch, header);
 	EmitLabel(state, header);
 	state.builder.AddFunction(spv::OpPhi, TypeU32(state), observed, initial, preheader, exchanged,
 	                          cont);
 	const auto next = desired(observed);
 	state.builder.AddFunction(spv::OpAtomicCompareExchange, TypeU32(state), exchanged, pointer,
-	                          ConstantU32(state, scope),
-	                          ConstantU32(state, spv::MemorySemanticsMaskNone),
-	                          ConstantU32(state, spv::MemorySemanticsMaskNone), next, observed);
+	                          ConstantU32(state, scope), ConstantU32(state, equal_semantics),
+	                          ConstantU32(state, unequal_semantics), next, observed);
 	const auto success = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), success, exchanged, observed);
 	state.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
@@ -920,8 +969,15 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 	EmitLabel(state, cont);
 	state.builder.AddFunction(spv::OpBranch, header);
 	EmitLabel(state, merge);
-	EmitAtomicMemoryBarrier(state, kind);
 	return observed;
+}
+
+inline bool IsDispatchBoundOnly(IR::Value value, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (value == IR::Value(true) || IR::IsDispatchBoundTest(value)) return true;
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || inst->GetOpcode() != IR::ValueOpcode::LogicalAnd || depth > 16u) return false;
+	return IsDispatchBoundOnly(inst->Arg(0), depth + 1u) && IsDispatchBoundOnly(inst->Arg(1), depth + 1u);
 }
 
 }

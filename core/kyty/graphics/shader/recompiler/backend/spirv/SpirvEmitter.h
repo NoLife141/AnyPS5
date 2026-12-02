@@ -13,6 +13,8 @@ namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
 inline constexpr uint32_t MeshAllocationLengthSpecId = 0;
 inline constexpr uint32_t MeshAllocationBaseDwords   = 2;
+inline constexpr uint32_t MeshLayerBaseSpecId        = 1;
+inline constexpr uint32_t MeshLayerCountSpecId       = 2;
 
 enum class FloatMinMax : uint8_t {
 	Cascade,
@@ -41,11 +43,15 @@ struct Profile {
 	uint32_t subgroup_stages = ~0u;
 	bool shader_resource_min_lod = true;
 	bool mesh_lds_padding = false;
+	bool maximal_reconvergence = false;
+	bool subgroup_extended_types = false;
 };
 
 inline constexpr Profile DefaultProfile {};
 
 struct SplitHints;
+
+[[nodiscard]] bool Canonicalize(std::vector<uint32_t>& words);
 
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   uint32_t       push_data_start_dword = 0,

@@ -71,6 +71,18 @@ public:
 		return target;
 	}
 
+	template <typename T>
+	[[nodiscard]] T* CopyUnchecked(const T* source, size_t count) {
+		static_assert(std::is_trivially_copyable_v<T>);
+		if (count == 0 || source == nullptr) {
+			return nullptr;
+		}
+		m_current->arrays -= RoundUp(sizeof(T) * count);
+		auto* target = reinterpret_cast<T*>(m_current->data + m_current->arrays);
+		std::memcpy(static_cast<void*>(target), source, sizeof(T) * count);
+		return target;
+	}
+
 	template <typename F>
 	void Record(F&& function) {
 		using Callable = std::decay_t<F>;
@@ -80,6 +92,25 @@ public:
 		constexpr auto size = RoundUp(sizeof(Entry) + sizeof(Callable));
 		auto*          record = static_cast<Entry*>(Allocate(size));
 		record->fn            = [](vk::CommandBuffer command, const void* payload) {
+			(*static_cast<const Callable*>(payload))(command);
+		};
+		record->size = static_cast<uint32_t>(size);
+		record->kind = RecordKind::Command;
+		::new (const_cast<void*>(record->Payload())) Callable(std::forward<F>(function));
+		m_commands++;
+	}
+
+	template <typename F>
+	void RecordUnchecked(F&& function) {
+		using Callable = std::decay_t<F>;
+		static_assert(std::is_trivially_copyable_v<Callable> &&
+		              std::is_trivially_destructible_v<Callable>);
+		static_assert(alignof(Callable) <= Alignment);
+		constexpr auto size = RoundUp(sizeof(Entry) + sizeof(Callable));
+		static_assert(size <= 128);
+		auto* record = reinterpret_cast<Entry*>(m_current->data + m_current->used);
+		m_current->used += size;
+		record->fn = [](vk::CommandBuffer command, const void* payload) {
 			(*static_cast<const Callable*>(payload))(command);
 		};
 		record->size = static_cast<uint32_t>(size);
@@ -107,12 +138,17 @@ public:
 
 	template <typename Acquire, typename Special>
 	static void Replay(const Chunk& chunk, Acquire&& acquire, Special&& special) {
-		size_t offset = 0;
+		size_t            offset = 0;
+		vk::CommandBuffer current {};
 		while (offset < chunk.used) {
 			const auto* record = reinterpret_cast<const Entry*>(chunk.data + offset);
 			if (record->kind == RecordKind::Command) {
-				record->fn(acquire(), record->Payload());
+				if (current == nullptr) {
+					current = acquire();
+				}
+				record->fn(current, record->Payload());
 			} else {
+				current = nullptr;
 				special(*record);
 			}
 			offset += record->size;
@@ -203,6 +239,7 @@ public:
 	void pipelineBarrier2(const vk::DependencyInfo* dependency) const {
 		pipelineBarrier2(*dependency);
 	}
+	[[nodiscard]] static uint64_t RecordedBarriers() noexcept;
 
 	void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
 		if (m_stream == nullptr) {
@@ -650,6 +687,13 @@ public:
 		}
 		m_stream->Record(
 		    [=](vk::CommandBuffer c) { c.setAttachmentFeedbackLoopEnableEXT(aspects); });
+	}
+	void setDepthClipEnableEXT(vk::Bool32 enable) const {
+		if (m_stream == nullptr) {
+			m_direct.setDepthClipEnableEXT(enable);
+			return;
+		}
+		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthClipEnableEXT(enable); });
 	}
 
 private:

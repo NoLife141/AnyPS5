@@ -2,12 +2,13 @@
 import argparse
 import json
 import math
-import shutil
-import subprocess
+import re
+from collections import Counter
 import sys
-import zlib
 from pathlib import Path
-from xml.sax.saxutils import escape
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import flame_look
 
 SCHEMA_VERSIONS = (2, 3)
 COMMON_KEYS = ("frame", "t", "wall_ms", "stage_thread", "threads", "stages", "counts", "gpu_ms", "paths", "compiles",
@@ -18,6 +19,15 @@ WORST = 20
 TOP_STAGES = 5
 TOLERANCE = 0.10
 QUIET = ("idle", "other")
+NULL_NOTICES = {
+    "bindless table texture bound as null image",
+    "view that would replace the bound depth target bound as null image",
+}
+FAILURE_KEYS = {"skipped": ("skipped",), "null_images": ("null_images",),
+                "defects": ("compute_compile_defects", "graphics_compile_defects")}
+FAILURE_KINDS = {"null_images": "null-image"}
+DEFECT_KINDS = {"dispatch": ("compute-compile", "compute_compile_defects"),
+                "draw": ("graphics-compile", "graphics_compile_defects")}
 
 
 class SchemaError(ValueError):
@@ -114,6 +124,8 @@ def validate(line, meta):
             raise SchemaError(f"{key} is not an object of numbers")
     for key in ("stalls", "skipped", "fallbacks", "null_images"):
         check_list(line, key)
+    if "defects" in line:
+        check_list(line, "defects")
     if line.get("partial"):
         if "open_op" in line and not isinstance(line["open_op"], dict):
             raise SchemaError("open_op is not an object")
@@ -171,7 +183,111 @@ def load(path):
         lines.append(value)
     if meta is None:
         raise SchemaError("no meta line")
+    normalize_failures(Path(path).parent, meta, lines)
     return meta, lines
+
+
+def shutdown_tail(directory, lines):
+    try:
+        control = (directory / "autopilot.log").read_text(encoding="utf-8", errors="replace")
+        log = (directory / "stderr.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    if not re.search(r"^\S+ arrêt \(SIGTERM\)\s*$", control, re.MULTILINE) or "[kyty] GPU teardown:" not in log:
+        return set()
+    frames, _, partial = frames_of(lines)
+    suffix = set()
+    for line in reversed(frames):
+        if not line["skipped"] or line["skipped_more"] or any(
+                item["cause"] != "unknown" or item["shader"] != "0000000000000000" for item in line["skipped"]):
+            break
+        suffix.add(line["frame"])
+    if suffix and min(suffix) in partial and not partial[min(suffix)]["skipped"]:
+        return suffix
+    return set()
+
+
+def normalize_failures(directory, meta, lines):
+    legacy = not meta.get("render_failure_accounting")
+    cancelled = shutdown_tail(directory, lines) if legacy and any(line["skipped"] for line in lines) else set()
+    for line in lines:
+        line.setdefault("defects", [])
+        line.setdefault("defects_more", 0)
+        if legacy:
+            if "generic_served" in line["counts"]:
+                line["counts"]["generic_attempted"] = line["counts"].pop("generic_served")
+            coverage = Counter()
+            for item in line["null_images"]:
+                if item["cause"] in ("conversion declined", "incompatible view"):
+                    coverage[item["shader"]] += item["n"]
+            fallbacks = []
+            for item in line["fallbacks"]:
+                cause = item["cause"]
+                if cause not in NULL_NOTICES:
+                    fallbacks.append(item)
+                    continue
+                duplicate = min(coverage[item["shader"]], item["n"]) if cause.startswith("bindless table") else 0
+                coverage[item["shader"]] -= duplicate
+                if item["n"] > duplicate:
+                    line["null_images"].append({**item, "n": item["n"] - duplicate})
+            line["fallbacks"] = fallbacks
+        for key in ("skipped", "null_images"):
+            for item in line[key]:
+                item["status"] = "failure"
+                item.setdefault("format", item.get("detail", "n/a" if key == "skipped" else "unavailable"))
+        for item in line["skipped"]:
+            if item["cause"] == "unknown":
+                item["cause"] = "compile-cancelled (inferred)" if line["frame"] in cancelled else "cause-unrecorded"
+
+
+def defect_kind(item):
+    return DEFECT_KINDS.get(item["op"], DEFECT_KINDS["dispatch"])[0]
+
+
+def defect_totals(line):
+    shown = Counter()
+    for item in line.get("defects", []):
+        shown[defect_kind(item)] += item["n"]
+    totals = Counter()
+    for kind, count_key in DEFECT_KINDS.values():
+        totals[kind] = max(shown[kind], line["counts"].get(count_key, 0))
+    more = shown.total() + line.get("defects_more", 0) - totals.total()
+    if more > 0:
+        totals[DEFECT_KINDS["dispatch"][0]] += more
+    return shown, totals
+
+
+def failure_summary(frames):
+    counts = Counter()
+    failure_frames = []
+    for line in frames:
+        has_failure = False
+        for key, count_keys in FAILURE_KEYS.items():
+            if key == "defects":
+                for item in line.get(key, []):
+                    counts[defect_kind(item), item["cause"], item["shader"]] += item["n"]
+                shown, totals = defect_totals(line)
+                for kind, total in totals.items():
+                    has_failure |= total > 0
+                    if total > shown[kind]:
+                        counts[kind, "detail-unavailable", "n/a"] += total - shown[kind]
+                continue
+            shown = 0
+            for item in line.get(key, []):
+                kind = FAILURE_KINDS.get(key, item["op"])
+                counts[kind, item["cause"], item.get("format", item.get("detail", "n/a"))] += item["n"]
+                shown += item["n"]
+            total = max(shown + line.get(f"{key}_more", 0), sum(line["counts"].get(name, 0) for name in count_keys))
+            has_failure |= total > 0
+            if total > shown:
+                kind = FAILURE_KINDS.get(key, "skip")
+                counts[kind, "detail-unavailable", "unavailable" if key == "null_images" else "n/a"] += total - shown
+        if has_failure:
+            failure_frames.append(line["frame"])
+    return {"total": counts.total(), "causes": [
+        {"kind": kind, "cause": cause, "format": format_, "count": count}
+        for (kind, cause, format_), count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    ]}, failure_frames
 
 
 def frames_of(lines):
@@ -245,13 +361,26 @@ def headline(line):
     if submits:
         total = sum(submits.values())
         parts.append(f"{total} submits (" + ", ".join(f"{n} {why}" for why, n in list(submits.items())[:3]) + ")")
-    for key, name in (("skipped", "skipped"), ("fallbacks", "served by a fallback"), ("null_images", "null images")):
+    _, defects = defect_totals(line)
+    for key, name, kind in (("skipped", "skipped operations failed", None), ("fallbacks", "served by a fallback", None),
+                            ("null_images", "null image binds failed", None),
+                            ("defects", "compute compiles after startup", "compute-compile"),
+                            ("defects", "graphics compiles after the first draw", "graphics-compile")):
         items = line.get(key) or []
-        total = sum(item["n"] for item in items) + line.get(f"{key}_more", 0)
+        if kind is not None:
+            items = [item for item in items if defect_kind(item) == kind]
+            total = defects[kind]
+        else:
+            total = sum(item["n"] for item in items) + line.get(f"{key}_more", 0)
+            if key in FAILURE_KEYS:
+                total = max(total, sum(line["counts"].get(name, 0) for name in FAILURE_KEYS[key]))
         if total:
-            first = items[0]
-            detail = f" {first['detail']}" if first.get("detail") else ""
-            parts.append(f"{total} {name} ({first['op']} {first['shader']}: {first['cause']}{detail})")
+            detail = ""
+            if items:
+                first = items[0]
+                extra = f" {first['detail']}" if first.get("detail") else ""
+                detail = f" ({first['op']} {first['shader']}: {first['cause']}{extra})"
+            parts.append(f"{total} {name}{detail}")
     stalls = line.get("stalls") or []
     if stalls:
         count = len(stalls) + line.get("stalls_more", 0)
@@ -287,6 +416,8 @@ def summarize(meta, lines):
     waits = {}
     submits_by = {}
     count_totals = {key: 0 for key in meta["counts"]}
+    if not meta.get("render_failure_accounting") and "generic_served" in count_totals:
+        del count_totals["generic_served"]
     deviations = []
     for line in frames:
         for key, value in line["stages"].items():
@@ -330,15 +461,15 @@ def summarize(meta, lines):
                 into = gpu_top.setdefault(f"{op['op']} {op['shader']}", [0.0, 0])
                 into[0] += op["ms"]
                 into[1] += op["n"]
-    events = {"stalls": 0, "stall_ms": 0.0, "skipped": 0, "fallbacks": 0, "null_images": 0}
+    events = {"stalls": 0, "stall_ms": 0.0, "skipped": 0, "fallbacks": 0, "null_images": 0, "defects": 0,
+              "graphics_defects": 0}
     causes = {}
     shaders = {}
     for line in frames:
         events["stalls"] += len(line["stalls"]) + line["stalls_more"]
         events["stall_ms"] += line["stall_ms"]
-        for key in ("skipped", "fallbacks", "null_images"):
-            events[key] += sum(item["n"] for item in line[key]) + line[f"{key}_more"]
-        for key, name in (("stalls", "stall"), ("skipped", "skip"), ("fallbacks", "fallback"), ("null_images", "null image")):
+        events["fallbacks"] += sum(item["n"] for item in line["fallbacks"]) + line["fallbacks_more"]
+        for key, name in (("stalls", "stall"), ("fallbacks", "fallback")):
             for item in line[key]:
                 detail = f" {item['detail']}" if item.get("detail") else ""
                 add(causes, f"{name} {item['op']} {item['shader']}: {item['cause']}{detail}", item.get("n", 1))
@@ -347,13 +478,27 @@ def summarize(meta, lines):
             entry["us"] += op["us"]
             entry["times"] += 1
             entry["slots"] += op["slots"]
-    compiles = {"background": 0, "driver_ms": 0.0, "words": 0}
+    failures, failure_frames = failure_summary(frames)
+    events["null_images"] = sum(row["count"] for row in failures["causes"] if row["kind"] == "null-image")
+    events["defects"] = sum(row["count"] for row in failures["causes"] if row["kind"] == "compute-compile")
+    events["graphics_defects"] = sum(row["count"] for row in failures["causes"] if row["kind"] == "graphics-compile")
+    events["skipped"] = failures["total"] - events["null_images"] - events["defects"] - events["graphics_defects"]
+    for key, count_key in (("fallbacks", "fallbacks"), ("skipped", "skipped"), ("null_images", "null_images"),
+                           ("defects", "compute_compile_defects"), ("graphics_defects", "graphics_compile_defects")):
+        if count_key in count_totals:
+            count_totals[count_key] = events[key]
+
+    def defect_programs(kind):
+        return sorted({row["format"] for row in failures["causes"]
+                       if row["kind"] == kind and row["cause"] != "detail-unavailable"})
+    compiles = {"background": 0, "driver_ms": 0.0, "words": 0, "translations": 0, "translate_ms": 0.0}
     game = {"submits": 0, "flips": 0, "flip_wait_ms": 0.0, "max_flips_behind": 0}
     memory = {}
     for line in frames:
-        for key in ("background", "words"):
+        for key in ("background", "words", "translations"):
             compiles[key] += line["compiles"].get(key, 0)
-        compiles["driver_ms"] += line["compiles"].get("driver_ms", 0.0)
+        for key in ("driver_ms", "translate_ms"):
+            compiles[key] += line["compiles"].get(key, 0.0)
         for key in ("submits", "flips", "flip_wait_ms"):
             game[key] += line["game"].get(key, 0)
         game["max_flips_behind"] = max(game["max_flips_behind"], line["game"].get("flips_behind", 0))
@@ -361,6 +506,7 @@ def summarize(meta, lines):
             if value is not None:
                 memory[f"max_{key}"] = max(memory.get(f"max_{key}", 0), value)
     compiles["driver_ms"] = round(compiles["driver_ms"], 3)
+    compiles["translate_ms"] = round(compiles["translate_ms"], 3)
     game["flip_wait_ms"] = round(game["flip_wait_ms"], 3)
     events["stall_ms"] = round(events["stall_ms"], 3)
     seconds = (max(line["t"] for line in lines) - min(line["t"] - line["wall_ms"] / 1000 for line in lines)) if lines else 0
@@ -393,9 +539,13 @@ def summarize(meta, lines):
             "skipped": line["skipped"][:5],
             "fallbacks": line["fallbacks"][:5],
             "null_images": line["null_images"][:5],
+            "defects": line.get("defects", [])[:5],
         })
     over = sum(1 for value in deviations if value > TOLERANCE)
+    rendering_status = "failed" if failure_frames else (
+        "no_failures_observed" if full and meta["version"] >= 3 else "unverified")
     return {
+        "rendering": {"status": rendering_status, "failure_frames": failure_frames},
         "frames": len(full),
         "partial_lines": sum(1 for line in lines if line.get("partial")),
         "unpresented_frames": sorted(set(partial) - set(full)),
@@ -434,6 +584,9 @@ def summarize(meta, lines):
         },
         "stage_shares": shares,
         "events": events,
+        "failures": failures,
+        "compute_compile_defects": {"count": events["defects"], "programs": defect_programs("compute-compile")},
+        "graphics_compile_defects": {"count": events["graphics_defects"], "programs": defect_programs("graphics-compile")},
         "top_causes": [[name, count] for name, count in sorted(causes.items(), key=lambda item: -item[1])[:20]],
         "costliest_shaders": [[name, round(entry["us"] / 1000, 3), entry["times"], entry["slots"]]
                               for name, entry in sorted(shaders.items(), key=lambda item: -item[1]["us"])[:20]],
@@ -460,64 +613,19 @@ def folded(lines):
     return {path: max(1, round(ms * 1000)) for path, ms in stacks.items() if ms > 0}
 
 
-def color(name):
-    value = zlib.crc32(name.encode("utf-8"))
-    return f"rgb({205 + value % 50},{80 + (value >> 8) % 120},{(value >> 16) % 55})"
+def flame_header(name, summary):
+    wall = summary["wall_ms"]
+    gpu = summary["gpu_ms"]
+    busy = gpu["mean"] / wall["mean"] if gpu["mean"] is not None and wall["mean"] else None
+    return flame_look.Header(run=name, frames=summary["frames"], open_frames=len(summary["unpresented_frames"]),
+                             wall_ms=wall["total"] or 0.0, median_ms=wall["p50"], p90_ms=wall["p90"],
+                             seconds=summary["seconds"] or 0.0, gpu_busy=busy)
 
 
-def builtin_svg(stacks, title):
-    root = {"name": "all", "value": 0, "children": {}}
-    for path, value in stacks.items():
-        node = root
-        node["value"] += value
-        for part in path.split(";"):
-            node = node["children"].setdefault(part, {"name": part, "value": 0, "children": {}})
-            node["value"] += value
-    def depth(node):
-        return 1 + max((depth(child) for child in node["children"].values()), default=0)
-    width, row = 1200, 18
-    height = row * depth(root) + 40
-    total = max(root["value"], 1)
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        f'font-family="monospace" font-size="11">',
-        f'<rect width="{width}" height="{height}" fill="#fdfdf6"/>',
-        f'<text x="{width / 2}" y="20" text-anchor="middle" font-size="14">{escape(title)}</text>',
-    ]
-    def draw(node, x, level, scale):
-        node_width = node["value"] * scale
-        if node_width < 0.3:
-            return
-        y = height - (level + 1) * row
-        label = f'{node["name"]} ({node["value"] / 1000:.1f} ms, {100 * node["value"] / total:.1f} %)'
-        parts.append(f'<g><title>{escape(label)}</title><rect x="{x:.2f}" y="{y}" width="{node_width:.2f}" '
-                     f'height="{row - 1}" fill="{color(node["name"])}" rx="2"/>')
-        chars = int(node_width / 7)
-        if chars >= 3:
-            text = label if len(label) <= chars else node["name"][:chars]
-            parts.append(f'<text x="{x + 3:.2f}" y="{y + row - 5}">{escape(text)}</text>')
-        parts.append("</g>")
-        offset = x
-        for child in sorted(node["children"].values(), key=lambda item: item["name"]):
-            draw(child, offset, level + 1, scale)
-            offset += child["value"] * scale
-    draw(root, 0, 0, width / total)
-    parts.append("</svg>")
-    return "\n".join(parts) + "\n"
-
-
-def flame(stacks, out, title):
+def flame(stacks, out, header):
     text = "".join(f"{path} {value}\n" for path, value in sorted(stacks.items()))
     (out.parent / "frames.folded").write_text(text, encoding="utf-8")
-    for tool in (["inferno-flamegraph", "--title", title, "--countname", "us"],
-                 ["flamegraph.pl", "--title", title, "--countname", "us"]):
-        if shutil.which(tool[0]) is None:
-            continue
-        result = subprocess.run(tool, input=text, capture_output=True, text=True, check=False)
-        if result.returncode == 0 and result.stdout.lstrip().startswith(("<?xml", "<svg")):
-            out.write_text(result.stdout, encoding="utf-8")
-            return tool[0]
-    out.write_text(builtin_svg(stacks, title), encoding="utf-8")
+    out.write_text(flame_look.svg(stacks, header), encoding="utf-8")
     return "built-in"
 
 
@@ -527,6 +635,21 @@ def joined(values, limit, unit=" ms"):
 
 def report(summary, drawer, run):
     out = []
+    status = summary["rendering"]["status"]
+    if status == "failed":
+        events = summary["events"]
+        defects = f", {events['defects']} compute compiles after startup" if events["defects"] else ""
+        if events["graphics_defects"]:
+            defects += f", {events['graphics_defects']} graphics compiles after the first draw"
+        out.append(f"rendering: failed ({events['skipped']} skipped operations, {events['null_images']} null images{defects}); "
+                   "FPS does not demonstrate a rendering improvement")
+    elif status == "unverified":
+        out.append("rendering: unverified (no presented frames with all rendering-failure counters)")
+    else:
+        out.append("rendering: no skipped operations or null images observed; image correctness is not checked")
+    unbound = summary["totals"]["counts"].get("unbound_draws", 0)
+    if unbound:
+        out.append(f"{unbound} draws without a bound framebuffer or pixel shader (not failures: nothing to render)")
     wall = summary["wall_ms"]
     out.append(f"frame profile of {run}: {summary['frames']} frames in {summary['seconds']} s"
                f" ({summary['fps']} fps), {summary['partial_lines']} partial lines, {summary['dropped']} dropped")
@@ -558,10 +681,24 @@ def report(summary, drawer, run):
     counts = summary["totals"]["counts"]
     out.append("counts: " + ", ".join(f"{key} {value}" for key, value in counts.items()))
     events = summary["events"]
-    out.append(f"blocking compiles {events['stalls']} ({events['stall_ms']} ms), skipped {events['skipped']}, "
-               f"fallbacks {events['fallbacks']}, null images {events['null_images']}; background compiles "
-               f"{summary['compiles']['background']} ({summary['compiles']['driver_ms']} ms driver, "
-               f"{summary['compiles']['words']} words)")
+    for key, what in (("compute_compile_defects", "compute pipeline compiles after startup"),
+                      ("graphics_compile_defects", "graphics compiles after the first draw")):
+        defects = summary[key]
+        if defects["count"]:
+            programs = defects["programs"]
+            listed = ", ".join(programs[:10]) + (f" and {len(programs) - 10} more" if len(programs) > 10 else "")
+            out.append(f"DEFECT: {defects['count']} {what}"
+                       + (f", programs {listed}" if programs else ", programs unavailable"))
+    compiles = summary["compiles"]
+    if compiles["translations"]:
+        out.append(f"DEFECT: {compiles['translations']} shader translations in the game ({compiles['translate_ms']} ms)")
+    for failure in summary["failures"]["causes"]:
+        out.append(f"  failure x{failure['count']}: {failure['kind']} | {failure['cause']} | {failure['format']}")
+    out.append(f"blocking compiles {events['stalls']} ({events['stall_ms']} ms), "
+               f"fallbacks {events['fallbacks']}; background compiles "
+               f"{compiles['background']} ({compiles['driver_ms']} ms driver, "
+               f"{compiles['words']} words); translations {compiles['translations']} "
+               f"({compiles['translate_ms']} ms)")
     game = summary["game"]
     out.append(f"game: {game['submits']} submits, {game['flips']} flips, waited {game['flip_wait_ms']} ms on flips, "
                f"at most {game['max_flips_behind']} flips behind")
@@ -599,7 +736,7 @@ def main(argv=None):
         return 0
     summary = summarize(meta, lines)
     (run / "summary.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
-    drawer = flame(folded(lines), run / "flame.svg", f"{run.name}: wall time by thread and stage")
+    drawer = flame(folded(lines), run / "flame.svg", flame_header(run.name, summary))
     text = report(summary, drawer, run)
     (run / "report.md").write_text("```\n" + "\n".join(text) + "\n```\n", encoding="utf-8")
     print("\n".join(text))

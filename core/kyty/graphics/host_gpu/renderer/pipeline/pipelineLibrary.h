@@ -31,6 +31,8 @@ enum class PipelineLibraryPart : uint32_t {
 };
 
 [[nodiscard]] bool PipelineLibrariesWanted();
+void               SetDynamicDepthClip(bool dynamic);
+[[nodiscard]] bool DynamicDepthClip();
 
 std::string GraphicsLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native);
 std::string GraphicsLibraryLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native,
@@ -48,12 +50,20 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
 struct BuiltGraphicsPipelineLibrary {
 	vk::Pipeline                    pipeline = nullptr;
 	std::array<vk::ShaderModule, 3> owned_modules {};
+	bool                            restored = false;
 };
 
 BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
     GraphicContext& graphics, vk::PipelineLayout layout, bool native_bindings, const GraphicsPipelineKey& key,
     const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part, vk::PipelineCache cache = nullptr,
     vk::PipelineCreateFlags flags = {});
+[[nodiscard]] bool GraphicsPipelineWholeOnDisk(GraphicContext& graphics, vk::PipelineLayout layout,
+                                               const GraphicsPipelineKey&                 key,
+                                               const std::array<const ShaderModule*, 4>& stages);
+[[nodiscard]] bool GraphicsPipelineLibraryOnDisk(GraphicContext& graphics, vk::PipelineLayout layout,
+                                                 const GraphicsPipelineKey&                 key,
+                                                 const std::array<const ShaderModule*, 4>& stages,
+                                                 PipelineLibraryPart                        part);
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
                                   const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries,
                                   vk::PipelineCreateFlags flags = {});
@@ -61,6 +71,17 @@ vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout l
 void PlaceBackgroundCompileThread(bool low_priority);
 
 [[nodiscard]] const char*& PipelineRouteNote();
+
+[[nodiscard]] inline bool FragmentReadsSamples(const ShaderModule* pixel) {
+	return pixel != nullptr && std::ranges::any_of(pixel->info.info.inputs, [](const auto& input) {
+		       return input.kind == ShaderRecompiler::IR::StageInputKind::SampleId ||
+		              input.kind == ShaderRecompiler::IR::StageInputKind::BaryCoordSmoothSample;
+	       });
+}
+
+[[nodiscard]] inline bool FragmentLibraryMultisample(const PipelineStaticParameters& params, bool reads_samples) {
+	return params.sample_shading_enable || reads_samples;
+}
 
 [[nodiscard]] std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
                                          const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout);
@@ -76,8 +97,21 @@ struct StageLibraryStates {
 
 [[nodiscard]] StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded);
 
+[[nodiscard]] inline bool RectListPreRasterization(const GraphicsPipelineKey&                 key,
+                                                   const std::array<const ShaderModule*, 4>& stages) {
+	return key.static_params.patch_control_points != 0 && stages[0] != nullptr && stages[1] == nullptr &&
+	       stages[2] == nullptr && stages[3] != nullptr && stages[0]->info.stage == ShaderType::Vertex;
+}
+
+[[nodiscard]] inline bool StagePart(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages) {
+	if (RectListPreRasterization(key, stages)) return true;
+	return (stages[0] == nullptr || stages[3] == nullptr) && key.static_params.patch_control_points == 0;
+}
+
 [[nodiscard]] inline bool RecordedLibrariesWanted(const std::array<const ShaderModule*, 4>& stages) {
-	return stages[0] != nullptr && stages[3] != nullptr;
+	return stages[0] != nullptr && (stages[3] != nullptr || std::ranges::any_of(stages, [](const ShaderModule* stage) {
+		       return stage != nullptr && stage->info.bindings.generic_graphics;
+	       }));
 }
 
 template <typename Parts>
@@ -117,6 +151,7 @@ public:
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
 	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile);
+	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
 	                    const Stages& stages);
@@ -124,6 +159,8 @@ public:
 		return m_optimized_ready.load(std::memory_order_acquire);
 	}
 	std::vector<Optimized> TakeOptimized();
+	void                   RequestStop();
+	[[nodiscard]] bool     StopUntil(std::chrono::steady_clock::time_point deadline);
 	void                   Stop();
 	void                   LogStats();
 	void                   Tick();
@@ -146,6 +183,9 @@ private:
 	                                 bool native, vk::PipelineLayout layout, bool urgent, Origin origin);
 	vk::Pipeline             Await(const std::shared_ptr<Library>& library);
 	void                     BuildIfQueued(const std::shared_ptr<Library>& library);
+	[[nodiscard]] bool       Restorable() const;
+	bool                     Claim(const std::shared_ptr<Library>& library);
+	void                     BuildClaimed(const std::shared_ptr<Library>& library, bool restore);
 	bool                     Build(const std::shared_ptr<Library>& library, BuildMode mode = BuildMode::Compile);
 	bool                     ReadyFromCache(const std::shared_ptr<Library>& library, bool claim_background = true);
 	bool                     BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile);
@@ -173,17 +213,21 @@ private:
 	std::mutex                                                              m_mutex;
 	std::condition_variable                                                 m_available;
 	std::condition_variable                                                 m_done;
+	std::condition_variable                                                 m_workers_done;
 	std::array<std::unordered_map<std::string, std::shared_ptr<Library>>, 4> m_parts;
 	std::unordered_map<std::string, PipelineCache::Pipeline>                 m_layouts;
 	std::deque<std::shared_ptr<Library>>                                     m_queue;
 	bool                                                                     m_stopping = false;
+	size_t                                                                   m_workers_active = 0;
 	std::vector<std::jthread>                                                m_workers;
 
 	std::mutex                m_optimized_mutex;
 	std::condition_variable   m_optimized_available;
+	std::condition_variable   m_optimized_done;
 	std::deque<OptimizedJob>  m_optimized_jobs;
 	std::vector<Optimized>    m_optimized;
 	bool                      m_optimized_stopping = false;
+	size_t                    m_optimized_active = 0;
 	std::atomic<uint64_t>     m_optimized_ready {0};
 	std::vector<std::jthread> m_optimized_workers;
 
@@ -212,6 +256,7 @@ private:
 	std::atomic<uint64_t>                m_from_cache_ns {0};
 	std::atomic<uint64_t>                m_released {0};
 	std::array<std::atomic<uint64_t>, 2> m_stage_requested {};
+	std::array<std::atomic<uint64_t>, 2> m_stage_on_disk {};
 	size_t                               m_recorded_kept = 0;
 };
 

@@ -23,6 +23,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "graphics/host_gpu/trackerTrace.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -439,6 +440,13 @@ extern "C" KytyDllStatus KytyDllCreate(const KytyDllHost* host, const KytyDllApi
     if (api == nullptr || !KytyDllHostMatches(host)) return KYTY_DLL_ABI_MISMATCH;
     g_host = host;
     const auto status = Guard([&] {
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+        static std::once_flag trace_shutdown;
+        std::call_once(trace_shutdown, [] {
+            if (Libs::Graphics::TrackerTrace::Enabled())
+                LibcRegisterShutdown_nid_postfix(&Libs::Graphics::TrackerTrace::Finalize);
+        });
+#endif
         static std::once_flag view;
         std::call_once(view, [] { Libs::LibKernel::Memory::Shim::EnableView(); });
         const auto* table = MakeApi();
@@ -574,6 +582,22 @@ void LibcRunReportSetGpu_nid_no_patch(unsigned vendorId, const char* name, const
 
 void LibcRunReportFramePresented_nid_no_patch() noexcept {
     Host(__func__)->run_report_frame_presented();
+}
+
+void LibcRunReportRenderFailure_nid_no_patch(uint8_t kind, uint8_t cause, int32_t format, int32_t viewFormat) noexcept {
+    if (const auto report = Host(__func__)->run_report_render_failure) report(kind, cause, format, viewFormat);
+}
+
+bool LibcRunReportEnabled_nid_no_patch() noexcept {
+    return Host(__func__)->run_report_compute_compile_defect != nullptr;
+}
+
+void LibcRunReportComputeCompileDefect_nid_no_patch(std::uint64_t programHash) noexcept {
+    if (const auto report = Host(__func__)->run_report_compute_compile_defect) report(programHash);
+}
+
+void LibcRunReportGraphicsCompileDefect_nid_no_patch(std::uint32_t stage, std::uint64_t programHash) noexcept {
+    if (const auto report = Host(__func__)->run_report_graphics_compile_defect) report(stage, programHash);
 }
 
 KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq) {

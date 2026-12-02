@@ -61,8 +61,9 @@ void CheckComputeQueueKeys() {
 	regs.cs_regs.data_addr = reinterpret_cast<uintptr_t>(code.data());
 	const auto key = [&](bool async, bool indirect) {
 		ShaderComputeInputInfo input {};
-		input.async_compute = async;
-		input.dispatch_indirect_threads = indirect;
+		input.async_compute              = async;
+		input.dispatch_thread_dimensions = indirect;
+		input.dispatch_indirect_threads  = indirect;
 		PrepareProgram(regs, input);
 		std::vector<uint32_t> words;
 		BuildStageStaticKey(input, words);
@@ -73,7 +74,7 @@ void CheckComputeQueueKeys() {
 		ShaderMapUserData(regs.cs_regs.data_addr, {.type = Prospero::ShaderBinaryType::kCs,
 		                                          .code_size_bytes = sizeof(code)});
 		Check(key(false, false) == key(true, false), "the compute queue stays out of the program key");
-		Check(key(false, false) != key(false, true), "indirect dispatch keeps its own program key");
+		Check(key(false, false) == key(false, true), "the dispatch mode stays out of the program key");
 	}
 }
 
@@ -343,81 +344,6 @@ void CheckImageTableLifetime(IR::ResourcePlan& plan, IR::SrtRuntime runtime) {
 	Poke(TableAddress + 7u * 4u, original);
 }
 
-void CheckImageTableWidths(IR::ResourcePlan& plan, const IR::SrtRuntime& runtime, TestImageHeap& heap, bool on) {
-	const auto original = plan.info.images.front();
-	const auto base = MakeTexture(TextureA, Format8888);
-	auto short_only = base;
-	short_only[4] = 0xe0000000u;
-	auto both = base;
-	both[7] = 0x1234u;
-	auto long_only = MakeTexture(TextureB, Format8888);
-	long_only[3] = (long_only[3] & 0x0fffffffu) | (static_cast<uint32_t>(Prospero::ImageType::kColor2DArray) << 28u);
-	const std::array entries {short_only, both, long_only};
-	for (size_t i = 0; i < entries.size(); ++i)
-		for (size_t j = 0; j < entries[i].size(); ++j)
-			Poke(TableAddress + i * 32u + j * 4u, entries[i][j]);
-
-	const auto check = [&](const Materialized& output, uint32_t root, bool short_view) {
-		if (!output.ok || root >= output.specialization.images.size()) return false;
-		const auto& image = output.specialization.images[root];
-		if (image.table >= output.snapshot.image_tables.size()) return false;
-		const auto& table = *output.snapshot.image_tables[image.table];
-		const std::vector<uint32_t> expected = short_view ? std::vector<uint32_t>{3,1,1,0} : std::vector<uint32_t>{3,0,1,2};
-		const auto& banks = output.snapshot.graphics_image_banks;
-		if (image.table_mapping_offset != IR::RuntimeTableMapping || root >= banks.size()) return false;
-		const auto at = banks[root];
-		return table.mapping == expected && table.slots.size() == (short_view ? 2u : 3u) &&
-		       SameTexture(table.slots[1], short_view ? base : both) &&
-		       (short_view || SameTexture(table.slots[2], long_only)) &&
-		       table.raw.size() == 24 && table.raw[4] == short_only[4] && table.raw[15] == both[7] &&
-		       at + expected.size() <= output.snapshot.flattened_srt.size() &&
-		       std::equal(expected.begin(), expected.end(), output.snapshot.flattened_srt.begin() + at);
-	};
-	heap.allow_direct = false;
-	heap.allow_rebind = true;
-	for (const bool first_short : {true,false}) {
-		Materialized first;
-		auto& root = plan.info.images[0];
-		root.r128 = first_short;
-		first.ok = IR::MaterializeResources(plan, runtime, first.snapshot, first.specialization);
-		Check(check(first, 0, first_short), "first width selects the proper image slots and words");
-		root.r128 = !first_short;
-		Materialized other;
-		other.ok = IR::MaterializeResources(plan, runtime, other.snapshot, other.specialization);
-		Check(check(other, 0, !first_short), "cross-call cache keeps the two widths distinct");
-		heap.allow_direct = true;
-		Materialized target;
-		target.ok = IR::MaterializeResources(plan, runtime, target.snapshot, target.specialization);
-		heap.allow_direct = false;
-		IR::ResourceSnapshot aligned;
-		heap.rebound_mapping.clear();
-		if (on && first.ok && other.ok && target.ok) {
-			Check(IR::RebindComputeImages(plan, runtime, other.snapshot, other.specialization, target.specialization, aligned) &&
-			      !heap.rebound_mapping.empty(), "matching captured image table can bind to the heap");
-			heap.rebound_mapping.clear();
-			IR::RebindComputeImages(plan, runtime, first.snapshot, first.specialization, target.specialization, aligned);
-			Check(heap.rebound_mapping.empty(), "captured image table with another width never reaches the heap");
-		}
-		first.ok = IR::MaterializeResources(plan, runtime, first.snapshot, first.specialization);
-		Check(check(first, 0, !first_short), "previous snapshot cannot provide slots of another width");
-	}
-
-	CheckImageTableLifetime(plan, runtime);
-
-	plan.info.images.push_back(original);
-	for (const bool first_short : {true,false}) {
-		plan.info.images[0].r128 = first_short;
-		plan.info.images[1].r128 = !first_short;
-		plan.info.images[1].skip_degamma = true;
-		plan.info.images[1].paired_view = 0u;
-		IR::CompileSrtWalker(plan);
-		Materialized mixed;
-		mixed.ok = IR::MaterializeResources(plan, runtime, mixed.snapshot, mixed.specialization);
-		Check(check(mixed, 0, first_short) && check(mixed, 1, !first_short) && mixed.snapshot.image_tables.size() == 2,
-		      "coexisting widths get distinct table mappings in either order");
-	}
-}
-
 void CheckStoredLayout(IR::CompiledShaderInfo built, const char* what) {
 	IR::Writer writer;
 	IR::IoAll(writer, built);
@@ -429,7 +355,27 @@ void CheckStoredLayout(IR::CompiledShaderInfo built, const char* what) {
 	      std::string("a module read back from the shader store keeps the shader data layout of its ") + what);
 }
 
-void CheckTableBankLayout() {
+struct FixedKindsHeap final: IR::ImageHeapSource {
+	uint32_t requests = 0;
+	bool     fixed    = true;
+
+	bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) override {
+		fixed = fixed && !request.table && request.step == 32u && request.fixed_kinds.size() == 3u;
+		++requests;
+		result = {.slots = TableAddress, .slot_count = 17};
+		return true;
+	}
+};
+
+bool HeapForm(const IR::ResourceSpecialization& specialization) {
+	return specialization.images.size() == 4u &&
+	       std::ranges::all_of(specialization.images, [](const auto& image) {
+		       return image.heap && image.indirect_root == 0u && image.table_capacity == 0u &&
+		              image.indirect_search_iterations == 0u;
+	       });
+}
+
+void CheckHeapTableLayout() {
 	ShaderComputeInputInfo info {};
 	info.wave_size          = 64;
 	info.host_subgroup_size = 64;
@@ -473,97 +419,34 @@ void CheckTableBankLayout() {
 	user[2] = 3;
 	user[6] = 96;
 	user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
-	TestImageHeap heap;
+	FixedKindsHeap heap;
 	const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &heap};
 	Materialized table;
 	table.ok = IR::MaterializeResources(plan, runtime, table.snapshot, table.specialization);
-	const auto& banks = table.snapshot.graphics_image_banks;
-	Check(table.ok && table.specialization.images.size() == 1 && table.specialization.images[0].table_capacity != 0 &&
-	          table.specialization.images[0].table_mapping_offset == IR::RuntimeTableMapping && banks.size() == 1,
-	      "a table without a dense root reads its position at run time");
-	if (!table.ok || banks.size() != 1 || table.snapshot.image_tables.size() != 1) return;
-	const auto& map = table.snapshot.image_tables.front()->mapping;
-	Check(banks[0] <= table.snapshot.flattened_srt.size() && map.size() <= table.snapshot.flattened_srt.size() - banks[0] &&
-	          std::equal(map.begin(), map.end(), table.snapshot.flattened_srt.begin() + banks[0]),
-	      "the table position points at the live table entries");
+	Check(table.ok && HeapForm(table.specialization) && table.snapshot.image_tables.empty() &&
+	          table.snapshot.graphics_image_banks.empty() && heap.fixed && heap.requests == 1u,
+	      "a compute image table is translated once into the heap with three fixed kinds");
+	if (!table.ok || !HeapForm(table.specialization)) return;
+	const auto  mapping = table.specialization.images[0].indirect_mapping_offset;
+	const auto& flat    = table.snapshot.flattened_srt;
+	Check(mapping + 3u <= flat.size() && flat[mapping] == 17u && flat[mapping + 1u] == static_cast<uint32_t>(TableAddress) &&
+	          flat[mapping + 2u] == static_cast<uint32_t>(TableAddress >> 32u),
+	      "the shader data points at the translated heap slots");
+	user[6] = 32;
+	Materialized shorter;
+	shorter.ok = IR::MaterializeResources(plan, runtime, shorter.snapshot, shorter.specialization);
+	const IR::SrtRuntime no_heap {.user_data = user, .read_specialization_memory = ReadMemory};
+	Materialized unbound;
+	unbound.ok = IR::MaterializeResources(plan, no_heap, unbound.snapshot, unbound.specialization);
+	Check(shorter.ok && unbound.ok && shorter.specialization == table.specialization &&
+	          unbound.specialization == table.specialization,
+	      "a shorter table and a missing heap keep the variant");
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, table.specialization, 0);
 	const auto& bindings = compiled.program.bindings;
-	Check(!compiled.spirv.empty() && bindings.image_bank_count == banks.size(),
-	      "the module reads exactly the table positions the dispatch writes");
-	Check(bindings.image_bank_count == 0 ||
-	          bindings.ImageBankDword() + bindings.image_bank_count <= bindings.ShaderDataDwords(),
-	      "the table positions sit inside the shader data");
-	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "table positions");
-}
-
-void CheckRuntimeTableLayout() {
-	ShaderComputeInputInfo info {};
-	info.wave_size          = 64;
-	info.host_subgroup_size = 64;
-	info.threads_num[0]     = 64;
-	info.threads_num[1]     = 1;
-	info.threads_num[2]     = 1;
-	info.thread_ids_num     = 1;
-	const std::vector<uint32_t> user_data(16, 0u);
-	const std::vector<uint32_t> code(LoopWords.begin(), LoopWords.end());
-	Recompiler::CompileOptions  options;
-	options.stage              = ShaderType::Compute;
-	options.wave_size          = 64;
-	options.shader_hash        = 0x9e3u;
-	options.dump_ir            = false;
-	options.user_data          = user_data;
-	options.input_info.compute = &info;
-	const auto source     = Recompiler::PrepareShaderSource(code, options);
-	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
-	auto       plan       = IR::ExtractResourcePlan(translated.program);
-	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
-	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
-		Check(false, "the run-time table fixture has one image read through a descriptor table");
-		return;
-	}
-	auto& indirect        = *plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
-	indirect.table_source = plan.info.buffers.front().source;
-	indirect.table_array  = true;
-	indirect.table_mask   = 0x7fu;
-	indirect.table_offset = 0;
-	translated.program.descriptor_sources = plan.descriptor_sources;
-	const auto a = MakeTexture(TextureA, Format8888);
-	const auto b = MakeTexture(TextureB, Format8888);
-	std::fill_n(g_guest, GuestBytes / 4u, 0u);
-	for (uint32_t i = 0; i < a.size(); ++i) {
-		Poke(TableAddress + i * 4u, a[i]);
-		Poke(TableAddress + 32u + i * 4u, b[i]);
-	}
-	std::array<uint32_t, 16> user {};
-	user[0] = user[4] = static_cast<uint32_t>(TableAddress);
-	user[1] = user[5] = static_cast<uint32_t>(TableAddress >> 32u);
-	user[2] = 3;
-	user[6] = 96;
-	user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
-	TestImageHeap heap;
-	const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &heap};
-	Materialized table;
-	table.ok = IR::MaterializeResources(plan, runtime, table.snapshot, table.specialization);
-	if (!table.ok || table.specialization.images.size() != 1 || table.specialization.images[0].table_capacity == 0u) {
-		Check(false, "the run-time table fixture materializes a table");
-		return;
-	}
-	auto runtime_shape                     = table.specialization;
-	runtime_shape.images[0].table_capacity = IR::RuntimeTableCapacity;
-	auto compiled = Recompiler::CompileProgram(std::move(translated), options, runtime_shape, 0);
-	const auto& bindings = compiled.program.bindings;
-	const auto  kind     = IR::DescriptorBindingForImage(compiled.program.info.images.front());
-	Check(!compiled.spirv.empty() && bindings.UsesRuntimeTables() && bindings.runtime_table_count == 1u &&
-	          kind.has_value() &&
-	          bindings.descriptor_counts[static_cast<size_t>(*kind)] == compiled.program.info.images.front().mip_count &&
-	          bindings.RuntimeTableDword() + bindings.runtime_table_count <= bindings.ShaderDataDwords(),
-	      "a run-time table adds no fixed descriptor to its root and one base word inside the shader data");
-	std::vector<IR::RuntimeTableRange> ranges;
-	const auto live = IR::RuntimeTableRanges(compiled.program.info.images, table.snapshot, ranges);
-	Check(live == table.snapshot.image_tables.front()->slots.size() && ranges.size() == 1u && ranges[0].first &&
-	          ranges[0].base == 0u && ranges[0].count == live,
-	      "a run-time table binds exactly its live slots");
-	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "run-time tables");
+	Check(!compiled.spirv.empty() && compiled.program.info.uses_image_heap && bindings.image_bank_count == 0u &&
+	          !bindings.UsesRuntimeTables(),
+	      "the module reads the image heap without banks or run-time tables");
+	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "heap tables");
 }
 
 void CheckStoredFormatLayout() {
@@ -613,7 +496,101 @@ void CheckStoredFormatLayout() {
 	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "buffer formats read at run time");
 }
 
-void RebindTableAndHeap(bool on) {
+void CheckRetainedImageTableMappings(IR::ResourcePlan& plan, IR::SrtRuntime runtime, uint32_t entries) {
+	constexpr auto   measured_table = GuestRegion + GuestBytes;
+	constexpr size_t descriptor_words = Texture {}.size();
+	std::vector<uint32_t> backing(entries * descriptor_words);
+	for (uint32_t entry = 0; entry < entries; ++entry) {
+		const auto texture = MakeTexture(TextureA + (entry % 128u) * 256u, Format8888);
+		std::ranges::copy(texture, backing.begin() + entry * descriptor_words);
+	}
+
+	auto user = std::vector<uint32_t>(runtime.user_data.begin(), runtime.user_data.end());
+	user[4] = static_cast<uint32_t>(measured_table);
+	user[5] = static_cast<uint32_t>(measured_table >> 32u);
+	user[6] = static_cast<uint32_t>(backing.size() * sizeof(uint32_t));
+	auto& root = plan.info.images.front();
+	root.r128 = true;
+	plan.descriptor_sources[root.source].indirect_descriptor->table_mask = user[6] - 1u;
+	TestImageHeap heap;
+	runtime.image_heap = &heap;
+	runtime.user_data = user;
+	runtime.userdata = &backing;
+	runtime.read_specialization_memory = [](void* userdata, uint64_t address, std::span<uint32_t> words) {
+		const auto& table = *static_cast<const std::vector<uint32_t>*>(userdata);
+		if (address >= measured_table && (address - measured_table) % sizeof(uint32_t) == 0) {
+			const auto offset = (address - measured_table) / sizeof(uint32_t);
+			if (offset < table.size() && words.size() <= table.size() - offset) {
+				std::ranges::copy(std::span(table).subspan(offset, words.size()), words.begin());
+				return true;
+			}
+		}
+		return ReadMemory(nullptr, address, words);
+	};
+
+	for (const bool mutate_ignored_word: {false, true}) {
+		std::array<Materialized, 10> retained;
+		std::vector<const IR::ImageTableSnapshot*> captures;
+		size_t raw_bytes = 0;
+		size_t slot_bytes = 0;
+		size_t mapping_bytes = 0;
+		size_t flattened_mapping_bytes = 0;
+		size_t flattened_size_bytes = 0;
+		size_t flattened_capacity_bytes = 0;
+		for (size_t index = 0; index < retained.size(); ++index) {
+			backing[7] = mutate_ignored_word ? static_cast<uint32_t>(index + 1u) : 0u;
+			auto& [ok, snapshot, specialization] = retained[index];
+			ok = IR::MaterializeResources(plan, runtime, snapshot, specialization);
+			if (!ok || snapshot.image_tables.size() != 1u || specialization.images.empty()) {
+				Check(false, "independent materialization captures one large fixed image table");
+				return;
+			}
+			const auto* capture = snapshot.image_tables.front().get();
+			const auto& first = *retained.front().snapshot.image_tables.front();
+			Check(capture->raw.size() == backing.size() && capture->raw[7] == backing[7] &&
+			          capture->slots.size() == 129u && capture->slots == first.slots &&
+			          capture->mapping.size() == entries + 1u && capture->mapping == first.mapping,
+			      "retained captures preserve the table mapping and record the original descriptor words");
+
+			const auto shader_offset = specialization.images.front().table_mapping_offset;
+			const auto offset        = shader_offset != IR::RuntimeTableMapping ? shader_offset
+			                           : snapshot.graphics_image_banks.empty() ? IR::RuntimeTableMapping
+			                                                                   : snapshot.graphics_image_banks.front();
+			const auto flattened = std::span(snapshot.flattened_srt);
+			const auto words = capture->mapping.size();
+			const auto padded = (words + IR::StableSrtWords - 1u) / IR::StableSrtWords * IR::StableSrtWords;
+			Check(offset <= flattened.size() && padded <= flattened.size() - offset &&
+			          std::ranges::equal(flattened.subspan(offset, words), capture->mapping) &&
+			          std::ranges::all_of(flattened.subspan(offset + words, padded - words),
+			                              [](uint32_t word) { return word == 0u; }),
+			      "each flattened table preserves its mapping and zero padding at the shader's offset");
+			Check(padded > words && flattened.size() == offset + padded &&
+			          snapshot.flattened_srt.capacity() <= offset + padded,
+			      "a single padded image table retains no more than its prefix and padded mapping size");
+			if (std::ranges::find(captures, capture) == captures.end()) {
+				captures.push_back(capture);
+				raw_bytes += capture->raw.capacity() * sizeof(uint32_t);
+				slot_bytes += capture->slots.capacity() * sizeof(IR::DescriptorValue);
+				mapping_bytes += capture->mapping.capacity() * sizeof(uint32_t);
+			}
+			flattened_mapping_bytes += capture->mapping.size() * sizeof(uint32_t);
+			flattened_size_bytes += flattened.size_bytes();
+			flattened_capacity_bytes += snapshot.flattened_srt.capacity() * sizeof(uint32_t);
+			Check(captures.size() == (mutate_ignored_word ? index + 1u : 1u),
+			      "unchanged descriptors share a capture and distinct raw words retain separate captures");
+			if (index == 2u || index + 1u == retained.size()) {
+				std::printf("retained image tables: entries=%u snapshots=%zu ignored_word_changes=%u captures=%zu "
+				            "raw_bytes=%zu slot_bytes=%zu mapping_bytes=%zu flattened_mapping_bytes=%zu "
+				            "flattened_size_bytes=%zu flattened_capacity_bytes=%zu\n",
+				            entries, index + 1u, static_cast<unsigned>(mutate_ignored_word), captures.size(),
+				            raw_bytes, slot_bytes, mapping_bytes, flattened_mapping_bytes, flattened_size_bytes,
+				            flattened_capacity_bytes);
+			}
+		}
+	}
+}
+
+void TableOnHeap(bool on) {
 	auto fixture = Translate();
 	auto& plan = fixture.plan;
 	Check(plan.info.images.size() == 1 && !plan.info.buffers.empty(), "fixture has a source image and buffer");
@@ -639,255 +616,33 @@ void RebindTableAndHeap(bool on) {
 	user[2] = 3;
 	user[6] = 96;
 	user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
-	TestImageHeap heap;
-	heap.kinds[0].dword_count = 8;
-	std::copy(a.begin(), a.end(), heap.kinds[0].dwords.begin());
+	FixedKindsHeap heap;
 	const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &heap};
-	Materialized table;
-	Materialized native_heap;
-	table.ok = IR::MaterializeResources(plan, runtime, table.snapshot, table.specialization);
-	heap.allow_direct = true;
-	native_heap.ok = IR::MaterializeResources(plan, runtime, native_heap.snapshot, native_heap.specialization);
-	Check(table.ok && native_heap.ok, "the fixture materializes both table and heap addressing");
-	if (!table.ok || !native_heap.ok) return;
+	Materialized natural;
 	Materialized fallback;
+	natural.ok  = IR::MaterializeResources(plan, runtime, natural.snapshot, natural.specialization);
 	fallback.ok = IR::MaterializeFallbackResources(plan, runtime, fallback.snapshot, fallback.specialization);
-	auto dynamic_table = table.specialization;
-	IR::ReadStridesAtRunTime(plan, dynamic_table);
-	Check(table.specialization.images[0].table_mapping_offset == IR::RuntimeTableMapping &&
-	          !table.snapshot.graphics_image_banks.empty(),
-	      "the natural table reads its position at run time");
-	if (table.snapshot.graphics_image_banks.empty()) return;
-	auto widened_table = dynamic_table;
-	widened_table.images[0].table_capacity *= 2u;
-	Check(fallback.ok && fallback.specialization == widened_table &&
-	          IR::AlignResources(plan, table.snapshot, table.specialization, fallback.specialization, nullptr) == on,
-	      "a small fallback table keeps one capacity tier of room and still serves the table dispatch");
-	{
-		auto large = table.specialization;
-		large.images[0].table_capacity = IR::MaxIndirectDescriptorProbes / 2u;
-		const std::array<const IR::ResourceSpecialization*, 1> recorded {&large};
-		Materialized ceiling;
-		ceiling.ok = IR::MaterializeFallbackResources(plan, runtime, ceiling.snapshot, ceiling.specialization, recorded);
-		Check(ceiling.ok && ceiling.specialization.images[0].table_capacity == IR::MaxIndirectDescriptorProbes,
-		      "a fallback table whose recorded capacity reaches half the ceiling takes the ceiling");
-		Check(IR::ComputeFallbackFirst(plan, table.specialization),
-		      "a fallback needed for a table of descriptors is built before the natural variant");
-	}
-	{
-		IR::SetRuntimeImageTableLimit(4096u);
-		Materialized runtime_tables;
-		runtime_tables.ok =
-		    IR::MaterializeFallbackResources(plan, runtime, runtime_tables.snapshot, runtime_tables.specialization);
-		auto expected                     = dynamic_table;
-		expected.images[0].table_capacity = IR::RuntimeTableCapacity;
-		Check(runtime_tables.ok && runtime_tables.specialization == expected,
-		      "with run-time tables the fallback table keeps no capacity");
-		auto big        = table;
-		auto wide_table = *big.snapshot.image_tables[0];
-		wide_table.slots.resize(60000u, wide_table.slots.back());
-		big.snapshot.image_tables[0]              = std::make_shared<const IR::ImageTableSnapshot>(std::move(wide_table));
-		big.specialization.images[0].table_capacity = 131072u;
-		Check(!IR::AlignResources(plan, big.snapshot, big.specialization, expected, nullptr),
-		      "a run-time table beyond the host's descriptor limit is refused");
-		IR::SetRuntimeImageTableLimit(262144u);
-		Check(IR::AlignResources(plan, big.snapshot, big.specialization, expected, nullptr) == on,
-		      "a run-time table serves a table larger than any capacity tier of its fallback");
-		auto huge        = big;
-		auto huge_table  = *huge.snapshot.image_tables[0];
-		huge_table.slots.resize(IR::MaxIndirectDescriptorProbes + 1u, huge_table.slots.back());
-		huge.snapshot.image_tables[0] = std::make_shared<const IR::ImageTableSnapshot>(std::move(huge_table));
-		Check(!IR::AlignResources(plan, huge.snapshot, huge.specialization, expected, nullptr),
-		      "a run-time table refuses a table beyond the per-table ceiling");
-		Check(!IR::AlignResources(plan, big.snapshot, big.specialization, fallback.specialization, nullptr),
-		      "a fixed fallback table refuses a table larger than its capacity");
-		auto images                     = plan.info.images;
-		images[0].table                 = 0;
-		images[0].table_capacity        = IR::RuntimeTableCapacity;
-		images.push_back(images[0]);
-		images.push_back(images[0]);
-		images[2].skip_degamma = true;
-		std::vector<IR::RuntimeTableRange> ranges;
-		const auto live = IR::RuntimeTableRanges(images, big.snapshot, ranges);
-		Check(live == 120000u && ranges.size() == 3u && ranges[0].first && !ranges[1].first && ranges[1].base == 0u &&
-		          ranges[2].first && ranges[2].base == 60000u && ranges[2].count == 60000u,
-		      "roots sharing a table and a view share their run-time range, another view gets its own");
-		IR::SetRuntimeImageTableLimit(0u);
-		Materialized fixed;
-		fixed.ok = IR::MaterializeFallbackResources(plan, runtime, fixed.snapshot, fixed.specialization);
-		Check(fixed.ok && fixed.specialization == fallback.specialization,
-		      "without host support the fallback table keeps a fixed capacity");
-	}
-	{
-		const std::array<const IR::ResourceSpecialization*, 2> known {&table.specialization, &fallback.specialization};
-		Materialized again;
-		again.ok = IR::MaterializeFallbackResources(plan, runtime, again.snapshot, again.specialization, known);
-		Check(again.ok && again.specialization == fallback.specialization,
-		      "a fallback rebuilt with the previous fallback among the known recipes keeps its capacity");
-	}
-	fallback.specialization.images[0].table_capacity = dynamic_table.images[0].table_capacity;
-	Check(fallback.ok && fallback.specialization == dynamic_table &&
-	          !fallback.snapshot.graphics_image_banks.empty() &&
-	          fallback.snapshot.graphics_image_banks[0] == table.snapshot.graphics_image_banks[0] &&
-	          fallback.snapshot.flattened_srt == table.snapshot.flattened_srt && fallback.snapshot.image_tables.size() == 1,
-	      "a materialization that avoids the heap takes the table form while the heap accepts the view");
-	auto shifted = table;
-	shifted.snapshot.graphics_image_banks[0] += 4;
-	shifted.snapshot.flattened_srt.insert(shifted.snapshot.flattened_srt.begin(), 4, 0);
-	IR::ResourceSnapshot bound;
-	Check(IR::AlignResources(plan, shifted.snapshot, shifted.specialization, dynamic_table, &bound) == on &&
-	          (!on || (bound.graphics_image_banks.at(0) == shifted.snapshot.graphics_image_banks[0] &&
-	                   bound.flattened_srt == shifted.snapshot.flattened_srt)),
-	      "the prepared table binds the current mapping offset");
-	Check(table.snapshot.image_tables.size() == 1 && native_heap.snapshot.image_tables.empty(),
-	      "table and heap use distinct address representations");
-	if (table.snapshot.image_tables.size() != 1 || !native_heap.snapshot.image_tables.empty()) return;
-	Check(IR::CanRebindComputeImages(plan, table.specialization, native_heap.specialization) == on,
-	      "ready heap shape can represent the same typed table");
-	IR::ResourceSnapshot rebound;
-	const bool to_heap = IR::RebindComputeImages(plan, runtime, table.snapshot, table.specialization,
-	                                            native_heap.specialization, rebound);
-	Check(to_heap == on, "table dispatch can rematerialize compatible heap bindings");
-	if (to_heap) {
-		Check(heap.rebound_mapping == std::vector<uint32_t> {3, 1, 2, 0},
-		      "heap bridge preserves entry ordinals and the null slot");
-		Check(rebound.flattened_srt == native_heap.snapshot.flattened_srt && rebound.images == native_heap.snapshot.images,
-		      "heap bridge produces the same resource shape as normal heap materialization");
-	}
-	const bool to_table = IR::RebindComputeImages(plan, runtime, native_heap.snapshot, native_heap.specialization,
-	                                             table.specialization, rebound);
-	Check(to_table == on, "heap dispatch can rematerialize compatible table bindings");
-	if (to_table) {
-		Check(rebound.image_tables.size() == 1 && rebound.image_tables[0]->mapping == table.snapshot.image_tables[0]->mapping &&
-		          rebound.flattened_srt == table.snapshot.flattened_srt,
-		      "table bridge preserves original descriptor lookup");
-	}
-	auto dynamic_heap = native_heap.specialization;
-	IR::ReadStridesAtRunTime(plan, dynamic_heap);
-	auto& output = dynamic_heap.buffers.front();
-	Check(IR::HasRuntimeStride(output.packed_stride), "the output buffer can read its live bounds");
-	output.packed_stride ^= IR::ExactBufferBounds;
-	Check(IR::RebindComputeImages(plan, runtime, table.snapshot, table.specialization, dynamic_heap, rebound) == on,
-	      "a table dispatch can bind a ready heap with a different dynamic output bound");
-	{
-		auto degamma_table = table.specialization;
-		degamma_table.images[0].skip_degamma = true;
-		Check(!IR::CanRebindComputeImages(plan, table.specialization, degamma_table),
-		      "table-to-table rebind still rejects differing degamma state");
-		Check(IR::CanRebindComputeImages(plan, native_heap.specialization, degamma_table) == on &&
-		          IR::CanRebindComputeImages(plan, degamma_table, native_heap.specialization) == on,
-		      "heap-table conversion allows skip_degamma mismatch pending rematerialization");
-		Check(IR::RebindComputeImages(plan, runtime, table.snapshot, degamma_table, native_heap.specialization, rebound) == on,
-		      "table with skip_degamma rematerializes cleanly onto a heap target");
-		Check(!IR::RebindComputeImages(plan, runtime, native_heap.snapshot, native_heap.specialization, degamma_table, rebound),
-		      "heap-to-table rebind still rejects after rematerialize when live sampler does not skip degamma");
-	}
-	using Step = IR::ServeRefusal::Step;
-	const auto refused = [&](Step step, uint32_t index = UINT32_MAX, bool after_rebind = false) {
-		const auto refusal = IR::ClosestServeRefusal();
-		IR::ClearServeRefusal();
-		return !on || (refusal.step == step && refusal.index == index && refusal.rebound == after_rebind);
-	};
-	IR::ClearServeRefusal();
-	auto invalid = native_heap.specialization;
-	invalid.images.back().numeric_class = Prospero::TextureNumericClass::Uint;
-	Check(!IR::CanRebindComputeImages(plan, table.specialization, invalid), "heap bridge rejects different child types");
-	Check(refused(Step::HeapKinds, 0), "a heap with other child types is named as the refusal");
-	invalid = table.specialization;
-	invalid.images[0].table_entry_mask ^= 1u;
-	Check(!IR::CanRebindComputeImages(plan, native_heap.specialization, invalid), "table bridge rejects different masks");
-	Check(refused(Step::TableConversion, 0), "a table with another mask is named as the refusal");
-	heap.allow_rebind = false;
-	uint32_t table_reads = 0;
-	auto refused_runtime = runtime;
-	refused_runtime.userdata = &table_reads;
-	refused_runtime.read_specialization_memory = [](void* data, uint64_t address, std::span<uint32_t> words) {
-		if (address == TableAddress) ++*static_cast<uint32_t*>(data);
-		return ReadMemory(nullptr, address, words);
-	};
-	Check(!IR::RebindComputeImages(plan, refused_runtime, table.snapshot, table.specialization, native_heap.specialization, rebound),
-	      "heap allocation rejection never installs an incompatible snapshot");
-	Check(table_reads == 0, "an unavailable heap candidate does not rebuild the local descriptor table");
-	Check(refused(Step::HeapUnavailable, 0), "a failed heap acquisition names the root that needs a heap view");
-	Check(!IR::AlignResources(plan, table.snapshot, table.specialization, native_heap.specialization, nullptr),
-	      "a table dispatch does not align with a heap variant of another view count");
-	Check(refused(Step::TableViewCount), "a table dispatch with another view count is named as the refusal");
-
-	auto widened = table.specialization;
-	widened.images[0].table_capacity *= 2;
-	Check(IR::AlignResources(plan, table.snapshot, table.specialization, widened, nullptr) == on,
-	      "an otherwise identical wider table accepts the existing slots");
-	Check(IR::ClosestServeRefusal().step == (on ? Step::None : Step::ResourceCount), "a variant that serves names no refusal");
-	IR::ClearServeRefusal();
-	widened.images[0].table_capacity = 1;
-	Check(!IR::AlignResources(plan, table.snapshot, table.specialization, widened, nullptr),
-	      "an undersized table rejects the existing slots");
-	Check(refused(Step::TableView, 0), "an undersized table is named as the refusal");
-	CheckImageTableWidths(plan, runtime, heap, on);
-
-	auto dense_fixture = Translate();
-	auto& bounded_plan = dense_fixture.plan;
-	auto& bounded_indirect = *bounded_plan.descriptor_sources[bounded_plan.info.images.front().source].indirect_descriptor;
-	bounded_indirect.table_source = bounded_plan.info.buffers.front().source;
-	bounded_indirect.table_scalar = true;
-	bounded_indirect.table_array = false;
-	bounded_indirect.table_maximum = 2u;
-	bounded_indirect.table_stride = 32u;
-	bounded_indirect.key_count = {};
-
-	std::fill_n(g_guest, GuestBytes / 4u, 0u);
-	for (uint32_t i = 0; i < a.size(); ++i) {
-		Poke(TableAddress + i * 4u, a[i]);
-		Poke(TableAddress + 32u + i * 4u, b[i]);
-	}
-	struct BoundedHeap final: IR::ImageHeapSource {
-		std::array<IR::DescriptorValue, 1> kinds {};
-		bool allow_direct = false;
-		bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) override {
-			if (!allow_direct || request.table || request.count == 0u) return false;
-			result = {.slots = TableAddress, .slot_count = 17u, .kinds = kinds};
-			return true;
-		}
-	} bounded_heap;
-	bounded_heap.kinds[0].dword_count = 8u;
-	std::copy(a.begin(), a.end(), bounded_heap.kinds[0].dwords.begin());
-	const IR::SrtRuntime bounded_runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &bounded_heap};
-	Materialized dense_shape;
-	bounded_heap.allow_direct = false;
-	dense_shape.ok = IR::MaterializeResources(bounded_plan, bounded_runtime, dense_shape.snapshot, dense_shape.specialization);
-	Materialized heap_shape;
-	bounded_heap.allow_direct = true;
-	heap_shape.ok = IR::MaterializeResources(bounded_plan, bounded_runtime, heap_shape.snapshot, heap_shape.specialization);
-	Check(dense_shape.ok && heap_shape.ok && dense_shape.specialization.images.size() >= 2u &&
-	          !dense_shape.specialization.images[0].heap && heap_shape.specialization.images[0].heap,
-	      "bounded table materializes both dense root and heap shapes");
-	if (dense_shape.ok && heap_shape.ok) {
-		Check(IR::CanRebindComputeImages(bounded_plan, dense_shape.specialization, heap_shape.specialization, &dense_shape.snapshot) == on,
-		      "ready heap shape can serve compatible dense root slots");
-		IR::ResourceSnapshot dense_rebound;
-		Check(IR::RebindComputeImages(bounded_plan, bounded_runtime, dense_shape.snapshot, dense_shape.specialization,
-		                              heap_shape.specialization, dense_rebound) == on,
-		      "dense root dispatch can rematerialize onto a ready heap module");
-		if (on) {
-			Check(dense_rebound.flattened_srt == heap_shape.snapshot.flattened_srt &&
-			          dense_rebound.images == heap_shape.snapshot.images,
-			      "dense-to-heap bridge produces the same resource shape as normal heap materialization");
-		}
-		IR::ClearServeRefusal();
-		auto uint_dense = dense_shape.specialization;
-		uint_dense.images.back().numeric_class = Prospero::TextureNumericClass::Uint;
-		Check(!IR::CanRebindComputeImages(bounded_plan, uint_dense, heap_shape.specialization),
-		      "dense-to-heap bridge rejects missing child kinds");
-		Check(refused(Step::HeapKinds, 0), "a missing dense child kind is named as HeapKinds");
-		IR::ClearServeRefusal();
-		bounded_heap.allow_direct = false;
-		IR::ResourceSnapshot unavailable_rebound;
-		Check(!IR::RebindComputeImages(bounded_plan, bounded_runtime, dense_shape.snapshot, dense_shape.specialization,
-		                               heap_shape.specialization, unavailable_rebound),
-		      "dense-to-heap bridge fails fast when heap acquisition fails");
-		Check(refused(Step::HeapUnavailable, 0), "failed bounded heap acquisition is named as HeapUnavailable");
-		bounded_heap.allow_direct = true;
-	}
+	Check(natural.ok && fallback.ok && HeapForm(natural.specialization) &&
+	          natural.specialization.images == fallback.specialization.images,
+	      "the natural and the fallback materializations read the table through one heap form");
+	if (!natural.ok || !fallback.ok) return;
+	Check(IR::AlignResources(plan, natural.snapshot, natural.specialization, fallback.specialization, nullptr) == on,
+	      "the fallback serves the natural dispatch");
+	const std::array<const IR::ResourceSpecialization*, 1> known {&natural.specialization};
+	Materialized again;
+	again.ok = IR::MaterializeFallbackResources(plan, runtime, again.snapshot, again.specialization, known);
+	Check(again.ok && again.specialization == fallback.specialization,
+	      "a fallback rebuilt with the natural recipe among the known recipes is the same");
+	plan.stage = ShaderType::Pixel;
+	TestImageHeap refusing;
+	CheckImageTableLifetime(plan, {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &refusing});
+	plan.stage = ShaderType::Compute;
+	const auto original_width = plan.info.images.front().r128;
+	const auto original_mask = indirect->table_mask;
+	CheckRetainedImageTableMappings(plan, runtime, 4096u);
+	CheckRetainedImageTableMappings(plan, runtime, 65536u);
+	plan.info.images.front().r128 = original_width;
+	indirect->table_mask = original_mask;
 }
 
 void CheckBufferBounds(const IR::ResourcePlan& plan, const Texture& texture, bool on) {
@@ -919,8 +674,6 @@ void CheckBufferBounds(const IR::ResourcePlan& plan, const Texture& texture, boo
 }
 
 void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on);
-void FallbackRoom(const IR::ResourcePlan& plan);
-void FallbackRoomHysteresis(const IR::ResourcePlan& plan);
 
 void Generic(bool on) {
 	const auto program = Translate();
@@ -944,12 +697,12 @@ void Generic(bool on) {
 	if (!floats.ok || !plain.ok || !mixed.ok) return;
 	Check(floats.specialization.images[0].indirect_root == 0u &&
 	          floats.specialization.images[0].indirect_search_iterations != 0u &&
-	          floats.specialization.images.size() == 8u,
-	      "two Float descriptors make a searched root with seven candidates");
+	          floats.specialization.images.size() == 16u,
+	      "two Float descriptors make a searched root with fifteen candidates");
 	Check(plain.specialization.images.size() == 1u &&
 	          plain.specialization.images[0].indirect_root == IR::ImageResource::NoIndirectImage,
 	      "one descriptor makes a plain root");
-	Check(mixed.specialization.images.size() == 8u &&
+	Check(mixed.specialization.images.size() == 16u &&
 	          mixed.specialization.images[1].numeric_class == Prospero::TextureNumericClass::Uint,
 	      "a Uint descriptor makes Uint candidates");
 	Check(!(plain.specialization == floats.specialization) && !(mixed.specialization == floats.specialization),
@@ -1006,7 +759,7 @@ void Generic(bool on) {
 		return std::count_if(widened.images.begin() + 1, widened.images.end(),
 		                     [&](const auto& image) { return image.numeric_class == type; });
 	};
-	Check(count(Prospero::TextureNumericClass::Uint) == 15 && count(Prospero::TextureNumericClass::Float) == 7,
+	Check(count(Prospero::TextureNumericClass::Uint) == 31 && count(Prospero::TextureNumericClass::Float) == 15,
 	      "the widened shape holds the known Float candidates and room for twice the new Uint ones");
 	Check(widened.images[0].indirect_mapping_offset == floats.specialization.images[0].indirect_mapping_offset,
 	      "the widened table starts where the SRT ends");
@@ -1033,55 +786,6 @@ void Generic(bool on) {
 	LazyReadiness(plan, floats.specialization, widened, a, c, on);
 	ReadyModuleGuards(plan, widened, a, c);
 	FallbackFirstOnlyBeyondArms(plan, floats.specialization, on);
-	FallbackRoom(plan);
-	FallbackRoomHysteresis(plan);
-}
-
-void FallbackRoomHysteresis(const IR::ResourcePlan& plan) {
-	const auto table_of = [](uint32_t candidates) {
-		std::vector<Texture> textures;
-		for (uint32_t index = 0; index < candidates; ++index)
-			textures.push_back(MakeTexture(TextureA + uint64_t {index} * 0x1000u, Format8888));
-		return textures;
-	};
-	std::array<uint32_t, 16> user_data {};
-	auto                     first = Materialize(plan, table_of(2u), 0, 3, &user_data);
-	Check(first.ok, "the first dispatch of two candidates materializes");
-	if (!first.ok) return;
-	IR::ResourceSpecialization fallback;
-	{
-		const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
-		IR::ResourceSnapshot snapshot;
-		Check(IR::MaterializeFallbackResources(plan, runtime, snapshot, fallback), "the first fallback materializes");
-	}
-	uint32_t rebuilds = 0;
-	for (const uint32_t candidates: {3u, 9u, 10u, 8u, 9u, 10u, 8u}) {
-		auto dispatch = Materialize(plan, table_of(candidates), 0, 3, &user_data);
-		if (!dispatch.ok) continue;
-		if (!IR::FallbackRoomExceeded(plan, fallback, dispatch.specialization)) continue;
-		++rebuilds;
-		const std::array<const IR::ResourceSpecialization*, 1> known {&dispatch.specialization};
-		const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
-		IR::ResourceSnapshot snapshot;
-		IR::ResourceSpecialization rebuilt;
-		if (IR::MaterializeFallbackResources(plan, runtime, snapshot, rebuilt, known)) fallback = std::move(rebuilt);
-	}
-	Check(rebuilds == 1u, "candidates growing to nine then moving by one rebuild the fallback once, not " + std::to_string(rebuilds));
-}
-
-void FallbackRoom(const IR::ResourcePlan& plan) {
-	std::vector<Texture> many;
-	for (uint32_t index = 0; index < 9u; ++index) many.push_back(MakeTexture(TextureA + uint64_t {index} * 0x1000u, Format8888));
-	const auto small = Materialize(plan, {MakeTexture(TextureA, Format8888), MakeTexture(TextureB, Format8888)});
-	const auto large = Materialize(plan, many);
-	Check(small.ok && large.ok && large.specialization.images.size() > small.specialization.images.size(),
-	      "nine distinct candidates need more slots than two");
-	if (!small.ok || !large.ok) return;
-	Check(IR::FallbackRoomExceeded(plan, small.specialization, large.specialization),
-	      "a dispatch with more candidates than the fallback has slots exceeds the fallback's room");
-	Check(!IR::FallbackRoomExceeded(plan, large.specialization, small.specialization) &&
-	          !IR::FallbackRoomExceeded(plan, small.specialization, small.specialization),
-	      "a dispatch that fits the fallback's slots does not exceed its room");
 }
 
 void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on) {
@@ -1181,17 +885,16 @@ int main() {
 	CheckPipelineInputFingerprints();
 	const char* setting = std::getenv("KYTY_GENERIC_COMPUTE_VARIANT");
 	const bool  on      = setting == nullptr || std::strcmp(setting, "0") != 0;
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	if (!MapGuest()) {
 		std::fprintf(stderr, "FAILED: the guest region could not be mapped\n");
 		return 1;
 	}
 	CheckComputeQueueKeys();
 	Generic(on);
-	CheckTableBankLayout();
-	CheckRuntimeTableLayout();
+	CheckHeapTableLayout();
 	CheckStoredFormatLayout();
-	RebindTableAndHeap(on);
+	TableOnHeap(on);
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);
 		return 1;

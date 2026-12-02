@@ -35,7 +35,10 @@ extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept;
 extern "C" void LibcRunReportMilestone_nid_no_patch(int milestone) noexcept;
 extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept;
 extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept;
+extern "C" void LibcRunReportRenderFailure_nid_no_patch(uint8_t kind, uint8_t cause, int32_t format, int32_t viewFormat) noexcept;
 extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept;
+extern "C" void LibcRunReportComputeCompileDefect_nid_no_patch(std::uint64_t programHash) noexcept;
+extern "C" void LibcRunReportGraphicsCompileDefect_nid_no_patch(std::uint32_t stage, std::uint64_t programHash) noexcept;
 extern "C" void LibcRunReportUnsupportedInstruction_nid_no_patch(const char* encoding, const char* opcode, long long opcodeValue, const char* file, int line) noexcept;
 extern "C" void LibcRunReportImageFormat_nid_no_patch(unsigned format, const char* name, int status, int usage) noexcept;
 extern "C" void LibcRunReportDescriptor_nid_no_patch(int type, int status, int usage) noexcept;
@@ -45,11 +48,118 @@ extern "C" void LibcRunReportSetGpu_nid_no_patch(unsigned vendorId, const char* 
 
 namespace RunReport {
 
+enum class FailureKind : uint8_t { NullImage, Draw, Dispatch, Buffer, Count };
+
+enum class BufferDefect : uint8_t { UndecodableFormat, ReservedDstSel, Count };
+
+inline constexpr std::array<std::string_view, static_cast<size_t>(BufferDefect::Count)> BufferDefectNames {
+    "undecodable buffer format",
+    "reserved buffer dst_sel",
+};
+
+inline constexpr uint32_t BufferDefectFormatBits = 7;
+
+[[nodiscard]] inline constexpr uint8_t BufferDefectCause(BufferDefect defect, uint32_t bufferFormat) {
+    return static_cast<uint8_t>((static_cast<uint32_t>(defect) << BufferDefectFormatBits) |
+                                (bufferFormat & ((1u << BufferDefectFormatBits) - 1u)));
+}
+
+enum class NullImageCause : uint8_t {
+    TextureCacheDeclined,
+    IncompatibleView,
+    IncompatibleDepthView,
+    InvalidMipView,
+    NumericClassMismatch,
+    UnsupportedTiling,
+    UnsupportedElementFormat,
+    InvalidDataRange,
+    InvalidView,
+    DataOutsideGuestMemory,
+    MetadataOutsideGuestMemory,
+    UnmappedMemory,
+    UnreadableMemory,
+    BoundDepthTarget,
+    DepthImageShape,
+    SmallerImage,
+    HeapImageExtent,
+    Count
+};
+
+inline constexpr std::array<std::string_view, static_cast<size_t>(NullImageCause::Count)> NullImageNames {
+    "the texture cache declined it",
+    "incompatible view",
+    "incompatible depth view",
+    "unsupported texture mip view",
+    "sampled image numeric class mismatch",
+    "unsupported tiling",
+    "unsupported texture element format",
+    "unsupported texture data range",
+    "unsupported texture view",
+    "data range outside guest memory",
+    "metadata range outside guest memory",
+    "unmapped memory",
+    "unreadable memory",
+    "a bound depth target holds its address",
+    "a depth image of another shape holds its address",
+    "a smaller image of its format holds its address",
+    "a GPU-written heap image of another extent holds its address",
+};
+
+enum class SkipCause : uint8_t {
+    Unknown,
+    UnresolvableResources,
+    CallTables,
+    UnsupportedCall,
+    RecompilerStopped,
+    StageNotPrepared,
+    FailedVariant,
+    ModuleNotBuilt,
+    NoPipeline,
+    TessellationOff,
+    TessellationWithGeometry,
+    TessellationLayout,
+    MeshLimits,
+    CompileCancelled,
+    ProgramUnavailable,
+    RuntimeTableLimit,
+    UnsupportedTopology,
+    NoFramebuffer,
+    MissingVertexExports,
+    MissingComputeProgram,
+    Count
+};
+
+inline constexpr std::array<std::string_view, static_cast<size_t>(SkipCause::Count)> SkipCauseNames {
+    "unknown",
+    "unresolvable-resources",
+    "call-tables",
+    "unsupported-call",
+    "recompiler-stopped",
+    "stage-not-prepared",
+    "failed-variant",
+    "module-not-built",
+    "no-pipeline",
+    "tessellation-off",
+    "tessellation-with-geometry",
+    "tessellation-layout",
+    "mesh-limits",
+    "compile-cancelled",
+    "program-unavailable",
+    "runtime-table-limit",
+    "unsupported-topology",
+    "no-framebuffer",
+    "missing-vertex-exports",
+    "missing-compute-program",
+};
+
 inline constexpr std::size_t MaxBytes = 65536;
 inline constexpr std::size_t MaxListedFunctions = 200;
 inline constexpr std::size_t MaxListedFormats = 100;
 inline constexpr std::size_t MaxTextCharacters = 300;
 inline constexpr std::size_t FrameTimeWindow = 2048;
+inline constexpr std::size_t MaxComputeCompileDefects = 128;
+inline constexpr std::size_t GraphicsCompileStages = 3;
+inline constexpr std::size_t MaxGraphicsCompileDefects = 128;
 inline constexpr long long SlowCompileNanoseconds = 100000000LL;
 
 template <typename TValue, std::size_t TCapacity>
@@ -141,6 +251,11 @@ struct FrameTimes {
     double p50 = 0.0, p90 = 0.0, p99 = 0.0;
 };
 
+struct RenderFailure {
+    std::string kind, cause, format;
+    std::int64_t count = 0;
+};
+
 struct Observations {
     std::optional<double> loaded, started, firstDraw, firstPresent;
     std::int64_t framesPresented = 0;
@@ -150,6 +265,14 @@ struct Observations {
     std::optional<std::int64_t> cacheHits;
     std::optional<double> shaderCompileMs;
     std::optional<std::int64_t> slowCompiles;
+    std::int64_t renderFailureCount = 0;
+    std::vector<RenderFailure> renderFailures;
+    std::int64_t computeCompileDefects = 0;
+    std::vector<std::uint64_t> computeCompilePrograms;
+    std::int64_t computeCompileUnlisted = 0;
+    std::int64_t graphicsCompileDefects = 0;
+    std::array<std::vector<std::uint64_t>, GraphicsCompileStages> graphicsCompilePrograms;
+    std::int64_t graphicsCompileUnlisted = 0;
     std::vector<FunctionEntry> functions;
     std::vector<UnsupportedEntry> unsupported;
     std::vector<FormatEntry> imageFormats;
@@ -290,7 +413,10 @@ public:
     std::vector<double> FrameTimesMilliseconds() const;
     void NoteMissingFunction(std::string_view library, std::string_view name, std::string_view source);
     void NoteShader(int what);
+    void NoteRenderFailure(FailureKind kind, uint8_t cause, int32_t format = 0, int32_t viewFormat = 0) noexcept;
     void NoteCompileTime(long long nanoseconds);
+    void NoteComputeCompileDefect(std::uint64_t programHash) noexcept;
+    void NoteGraphicsCompileDefect(std::uint32_t stage, std::uint64_t programHash) noexcept;
     double CompileMilliseconds() const;
     void NoteUnsupportedInstruction(std::optional<std::string> encoding, std::optional<std::string> opcode, std::optional<std::int64_t> opcodeValue, std::string_view source);
     void NoteImageFormat(std::int64_t format, std::optional<std::string> name, Status status, int usage);
@@ -331,6 +457,13 @@ private:
     std::atomic<std::int64_t> firstFrameNanos{-1};
     std::atomic<std::int64_t> lastFrameNanos{-1};
     std::atomic<std::int64_t> compiled{0}, failedShaders{0}, cacheHitCount{0}, compileNanos{0}, slowCompileCount{0};
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::atomic<std::uint64_t> computeCompileDefects{0};
+    std::atomic<std::uint64_t> computeCompileUnlisted{0};
+    std::array<std::atomic<std::uint64_t>, MaxComputeCompileDefects> computeCompilePrograms{};
+    std::atomic<std::uint64_t> graphicsCompileDefects{0};
+    std::atomic<std::uint64_t> graphicsCompileUnlisted{0};
+    std::array<std::array<std::atomic<std::uint64_t>, MaxGraphicsCompileDefects>, GraphicsCompileStages> graphicsCompilePrograms{};
     std::atomic<int> lost[4];
     std::atomic<const std::atomic<unsigned long long>*> descriptorCounters{nullptr};
     std::atomic<const std::atomic<unsigned long long>*> formatCounters{nullptr};

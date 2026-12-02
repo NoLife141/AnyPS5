@@ -3,12 +3,20 @@
 
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <array>
+#include <optional>
+#include <span>
+#include <utility>
+
 #if defined(ANYPS5_KYTY)
 #include <functional>
 #include <optional>
+#include <string>
 #endif
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
+
+inline constexpr size_t StableSrtWords = 4096u;
 
 struct ResourceSpecialization {
 	struct Buffer {
@@ -76,39 +84,54 @@ bool DecodeResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 
 void SetComputeIndirectFloors(size_t keys, size_t images);
+void ConfigureRecompiler();
 void     SetRuntimeImageTableLimit(uint32_t descriptors);
 uint32_t RuntimeImageTableLimit();
 void NormalizeComputeTableMappings(ResourceSpecialization& shape, ResourceSnapshot* snapshot = nullptr);
 void OrderDenseCandidates(ResourceSpecialization& specialization);
 
 bool HasIndirectBuffers(const ResourcePlan& program);
+bool HasIndirectSamplers(const ResourcePlan& program);
 bool IndirectBufferMaterializationFailed();
 bool IndirectSamplerMaterializationFailed();
+bool GenericSamplerMaterializationFailed();
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime& runtime,
                                   ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                                   std::span<const ResourceSpecialization* const> known = {});
 
-bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal = nullptr,
-                          std::span<const uint32_t> recorded_tables = {});
+bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal = nullptr);
 bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runtime, ResourceSnapshot& snapshot,
                                 ResourceSpecialization& live, const ResourceSpecialization& generic);
+[[nodiscard]] std::string TakeGenericGraphicsRefusal();
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
                          const ResourceSpecialization& live, const ResourceSpecialization& generic);
 
 bool ReadsStrideAtRunTime(const ResourcePlan& program, uint32_t index,
                           const ResourceSpecialization::Buffer& buffer);
 void ReadStridesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
+void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
+void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization,
+                                uint32_t call_words = 0);
+void ReadComputeMipCountsAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization);
+void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words = 0);
+void AddComputeSelectionForms(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words = 0);
+void PadComputeSelections(const ResourcePlan& plan, ResourceSpecialization& specialization);
 [[nodiscard]] uint32_t RuntimeStrideData(const ShaderBufferResource& descriptor);
+struct BufferReachDispatch {
+	std::array<uint32_t, 3> groups {};
+	std::array<uint32_t, 3> threads {};
+};
+[[nodiscard]] std::optional<std::pair<uint64_t, uint64_t>> BufferReachBytes(std::span<const BufferReachTerm> reach, uint64_t stride,
+                                                                           const BufferReachDispatch& dispatch,
+                                                                           std::span<const uint32_t> user_data,
+                                                                           uint32_t user_data_base);
 uint32_t FormattedReadComponents(const ResourcePlan& program, uint32_t index);
+enum class FormattedBufferDefect : uint8_t { None, UndecodableFormat, ReservedDstSel };
+[[nodiscard]] FormattedBufferDefect FindFormattedBufferDefect(const ResourcePlan* plan, const BufferResource& resource,
+                                                               uint32_t index, const ShaderBufferResource& descriptor);
 #if defined(ANYPS5_KYTY)
-[[nodiscard]] bool GraphicsTableHeapRetryEnabled();
-[[nodiscard]] bool MaterializeGraphicsTableHeapVariant(const ResourcePlan& program, const SrtRuntime& runtime,
-                                                       const ResourceSnapshot& dense_snapshot,
-                                                       const ResourceSpecialization& dense_specialization,
-                                                       const ResourceSpecialization& candidate,
-                                                       ResourceSnapshot& rebound);
 bool SharesEmptyBuffers();
 void ShareNullBufferVariants(const ResourcePlan& program, ResourceSpecialization& specialization,
                              bool runtime_stride);
@@ -205,9 +228,11 @@ ComputeServeChoice ServeComputeDispatch(const ResourcePlan& program, std::span<c
                                         uint32_t push_data_cursor, const ComputeModuleProbe* probe = nullptr);
 bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization);
 bool ComputeFallbackFirst(const ResourcePlan& program, const ResourceSpecialization& specialization);
-bool FallbackRoomExceeded(const ResourcePlan& program, const ResourceSpecialization& fallback,
-                          const ResourceSpecialization& natural);
 std::vector<uint32_t> GenericHeapKinds(const ImageResource& image);
+bool ComputeHeapImage(const ResourcePlan& plan, uint32_t index);
+bool ComputeBankImage(const ResourcePlan& plan, uint32_t index);
+bool ComputeImageViewHeapable(const ResourcePlan& plan, uint32_t index, const ResourceSpecialization::Image& view);
+std::vector<uint8_t> ComputeDataImages(const ResourcePlan& plan, const ResourceSpecialization& specialization);
 bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> buffers, const ResourceSnapshot& snapshot,
                         std::span<uint32_t> shader_data);
 
@@ -235,10 +260,13 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
                                  uint32_t sampler_limit = UINT32_MAX);
 
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization);
+bool ResourceSpecializationFits(const ShaderInfo& info, const ResourceSpecialization& specialization);
 
 bool     ImageDescriptorIsNull(const DescriptorValue& descriptor);
 bool     BoundedTableDropsImage(const ImageResource& root, const DescriptorValue& descriptor);
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value);
+uint32_t ComputeHeapKind(const ImageResource& root, DescriptorValue& value);
+void     SetHostSrgbViews(bool r8, bool r8g8);
 ImageResource ImageTableHeapProfile(const ImageResource& root, bool skip_degamma);
 uint32_t ImageTableHeapKind(const ImageResource& profile, DescriptorValue& value);
 bool ImageTableHeapExemplar(const ImageResource& profile, const DescriptorValue& value);

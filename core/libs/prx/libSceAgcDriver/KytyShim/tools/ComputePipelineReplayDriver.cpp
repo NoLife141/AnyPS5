@@ -4,8 +4,10 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <cinttypes>
 #include <cstdio>
@@ -65,6 +67,7 @@ int ReplayComputePipeline(const std::filesystem::path& store, uint64_t moduleId,
 
     Common::SoftExitScope softExit;
     KytyShim::StartRuntime();
+    ShaderRecompiler::IR::ConfigureRecompiler();
     ReplayResources resources;
     auto& graphics = resources.graphics;
     std::string error;
@@ -95,8 +98,15 @@ int ReplayComputePipeline(const std::filesystem::path& store, uint64_t moduleId,
         std::fputs("Could not create an empty Vulkan pipeline cache\n", stderr);
         return 3;
     }
-    if (module.info.info.uses_image_heap) graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
-    module.module = CompileSPV(spirv, graphics.device);
+    if (module.info.info.uses_image_heap) graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
+    const auto simplified = SimplifyRedundantActiveMaskSelectSpirv(spirv);
+    if (!simplified.empty() && !validator.Validate(simplified.data(), simplified.size(), validatorOptions)) {
+        std::fputs("Simplified compute shader contains invalid SPIR-V\n", stderr);
+        return 2;
+    }
+    module.module = CompileSPV(simplified.empty() ? std::span<const uint32_t>(spirv)
+                                                  : std::span<const uint32_t>(simplified),
+                               graphics.device);
     const bool binaries = !binaryCache.empty() && graphics.compute_pipeline_binaries;
     if (binaries) graphics.compute_pipeline_binary_directory = binaryCache;
     const auto filesBefore = binaries ? CountBinaryFiles(binaryCache) : 0u;

@@ -7,9 +7,11 @@
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #endif
+#include "graphics/presentation/blockingNoticeGate.h"
 #include "graphics/presentation/precompileNotice.h"
 
 #include <algorithm>
@@ -33,8 +35,6 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr double SlowSeconds   = 0.5;
-constexpr auto   NoticeLinger  = std::chrono::seconds(3);
 constexpr auto     WatchPeriod = std::chrono::milliseconds(100);
 constexpr auto     LogPeriod   = std::chrono::seconds(10);
 constexpr auto     StallShown  = std::chrono::seconds(3);
@@ -104,7 +104,7 @@ PipelineCache::StallScope::StallScope(PipelineCache& cache, const char* what, ui
 	StallSnapshot::EnterCompileWait(this, what, hash);
 	std::scoped_lock lock(cache.m_stall_mutex);
 	m_started = std::chrono::steady_clock::now();
-	if (hash != 0) cache.m_shader_waits.push_back({this, hash, m_started});
+	if (hash != 0) cache.m_shader_waits.push_back({this, hash, m_started, what, why});
 }
 
 static const char* ComputeWrites(const ShaderModule& module) {
@@ -134,7 +134,6 @@ void PipelineCache::StallScope::Stages(const std::array<const ShaderModule*, 4>&
 }
 
 void PipelineCache::NoteGenericServe(GenericServe state, uint64_t program) {
-	if (state == GenericServe::Served) Common::FrameProfile::Count(Common::FrameProfile::Counter::GenericServed);
 	if (state != GenericServe::Served && state != GenericServe::PipelineMissing &&
 	    t_draw_generic.state != GenericServe::Served) {
 		return;
@@ -417,13 +416,40 @@ PipelineCache::PipelineStall PipelineCache::GetPipelineStall() const {
 	if (!m_shader_waits.empty()) {
 		stall.hash = m_shader_waits.front().hash;
 		stall.hash_since = m_shader_waits.front().since;
+		stall.what = m_shader_waits.front().what;
+		stall.why = m_shader_waits.front().why;
 	}
 #endif
 	return stall;
 }
 
 void PipelineCache::StartPrecompile() {
-	m_precompile = std::jthread([this](const std::stop_token& stop) { Precompile(stop); });
+	std::lock_guard lock(m_precompile_mutex);
+	m_precompile_active = true;
+	m_precompile = std::jthread([this](const std::stop_token& stop) {
+		struct ActiveGuard {
+			PipelineCache& owner;
+			~ActiveGuard() {
+				{
+					std::lock_guard guard_lock(owner.m_precompile_mutex);
+					owner.m_precompile_active = false;
+				}
+				owner.m_precompile_done.notify_all();
+			}
+		};
+		const ActiveGuard active_guard {*this};
+		Precompile(stop);
+	});
+}
+
+void PipelineCache::RequestStopPrecompile() {
+	std::lock_guard lock(m_precompile_mutex);
+	if (m_precompile.joinable()) m_precompile.request_stop();
+}
+
+bool PipelineCache::WaitPrecompileUntil(std::chrono::steady_clock::time_point deadline) {
+	std::unique_lock lock(m_precompile_mutex);
+	return m_precompile_done.wait_until(lock, deadline, [this] { return !m_precompile_active; });
 }
 
 void PipelineCache::Precompile(const std::stop_token& stop) {
@@ -444,7 +470,7 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		return e;
 	};
 
-	Clock::time_point                      slow_until;
+	BlockingNoticeGate                     gate;
 	bool                                   stalled    = false;
 	Clock::time_point                      stall_since;
 	Clock::time_point                      stall_logged;
@@ -456,11 +482,6 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 	uint64_t                               stall_base = 0;
 #endif
 	bool                                   shown       = false;
-#if defined(ANYPS5_KYTY)
-	uint64_t                               notice_created = 0;
-#else
-	uint64_t                               notice_base = 0;
-#endif
 	Clock::time_point                      notice_shown_at;
 	bool                                   bar_shown = false;
 	std::optional<Clock::time_point>       bar_work_since;
@@ -477,6 +498,14 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 #if defined(ANYPS5_KYTY)
 #if defined(__GLIBC__)
 	Clock::time_point next_heap_check {};
+	struct SavedRelease {
+		Clock::time_point logged = Clock::now();
+		size_t            libraries = 0;
+		uint32_t          trims     = 0;
+		Clock::duration   trim_time {};
+		uint64_t          returned  = 0;
+		uint64_t          rss       = 0;
+	} saved_release;
 #endif
 	Clock::time_point stats_logged = Clock::now();
 	Clock::time_point shader_wait_logged;
@@ -485,7 +514,30 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		sleep(WatchPeriod);
 #if defined(ANYPS5_KYTY)
 #if defined(__GLIBC__)
-		if (Clock::now() >= next_heap_check) {
+		if (m_retention == PipelineRetention::ReleaseSaved && Clock::now() >= next_heap_check) {
+			next_heap_check = Clock::now() + std::chrono::seconds(5);
+			if (m_libraries != nullptr) saved_release.libraries += m_libraries->ReleaseUnused(Clock::duration::zero());
+			const auto trim_start = Clock::now();
+			const auto trim       = Common::TrimUnusedHeap();
+			saved_release.trim_time += Clock::now() - trim_start;
+			if (trim) {
+				saved_release.trims++;
+				saved_release.returned += trim->rss_before - std::min(trim->rss_before, trim->rss_after);
+				saved_release.rss = trim->rss_after;
+			}
+			if (Clock::now() - saved_release.logged >= std::chrono::minutes(1)) {
+				if (saved_release.libraries != 0 || saved_release.trims != 0) {
+					const auto gib = [](uint64_t bytes) { return static_cast<double>(bytes) / static_cast<double>(1ull << 30); };
+					PrecompileLog("[kyty-heap-trim] last minute: released {} pipeline libraries once built, {} heap trims "
+					              "returned {:.2f} GiB in {:.0f} ms, resident {:.2f} GiB after the last trim, {:.2f} GiB of "
+					              "SPIR-V spilled",
+					              saved_release.libraries, saved_release.trims, gib(saved_release.returned),
+					              std::chrono::duration<double, std::milli>(saved_release.trim_time).count(),
+					              gib(saved_release.rss), gib(m_spill != nullptr ? m_spill->Bytes() : 0));
+				}
+				saved_release = {};
+			}
+		} else if (Clock::now() >= next_heap_check) {
 			next_heap_check = Clock::now() + std::chrono::seconds(5);
 			const auto memory = Common::ReadSystemMemory();
 			if (memory && memory->available < ManifestAdmission::Reserve(memory->total)) {
@@ -537,12 +589,6 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 			              std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
 		}
 #endif
-		const auto creations = GetDriverCreations(SlowSeconds);
-		const bool waits_slow = stall.threads != 0 && now - stall.since >= std::chrono::duration<double>(SlowSeconds);
-		const uint32_t slow = creations.slow;
-		if (slow != 0 || waits_slow) {
-			slow_until = now + NoticeLinger;
-		}
 		if (!stalled && stall.threads != 0 && now - stall.since >= StallShown) {
 			stalled      = true;
 			stall_since  = stall.since;
@@ -617,57 +663,32 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 			}
 		}
 
-		std::optional<PrecompileNoticeState> state;
-		if (stalled || waits_slow) {
-			state = PrecompileNoticeState::Waiting;
-		} else if (now < slow_until) {
-			state = PrecompileNoticeState::Compiling;
-		}
-		if (!state) {
+		BlockingWait waiting {.threads = stall.threads, .since = stall.since};
+#if defined(ANYPS5_KYTY)
+		waiting.hash       = stall.hash;
+		waiting.hash_since = stall.hash_since;
+		waiting.cause      = stall.what;
+		waiting.why        = stall.why;
+#endif
+		const auto notice = gate.Update(now, waiting);
+		if (!notice) {
 			if (shown) {
 				shown = false;
 				HidePrecompileNotice();
-				PrecompileLog("Pipeline notice: hidden after {:.1f} s, {:.1f} s after the last compilation over {:.1f} s",
-				              seconds(now - notice_shown_at), seconds(now - (slow_until - NoticeLinger)), SlowSeconds);
+				PrecompileLog("Pipeline notice: hidden after {:.1f} s, {:.1f} s after the last wait of a draw or dispatch",
+				              seconds(now - notice_shown_at), seconds(now - gate.LastBlocked()));
 			}
 			continue;
 		}
 		if (!shown) {
 			shown           = true;
 			notice_shown_at = now;
-#if defined(ANYPS5_KYTY)
-			notice_created = m_pipelines_created.load(std::memory_order_relaxed);
-#else
-			notice_base = e.finished;
-#endif
-			PrecompileLog("Pipeline notice: shown, state {} ({} driver creations for {:.1f} s, {} pipelines pending, "
-			              "{} game threads waiting)",
-			              *state == PrecompileNoticeState::Waiting ? "waiting" : "compiling", creations.running,
-			              creations.longest, e.pending, stall.threads);
+			PrecompileLog("Pipeline notice: shown, a draw or dispatch has waited {} s ({} game threads waiting, shader {:016x}, "
+			              "{} pipelines pending, {} driver creations running)",
+			              notice->seconds, notice->waiting_threads, notice->waiting_hash, e.pending,
+			              GetDriverCreations(0.0).running);
 		}
-#if defined(ANYPS5_KYTY)
-		const auto     done = static_cast<uint32_t>(m_pipelines_created.load(std::memory_order_relaxed) - notice_created);
-		const uint32_t todo = std::max({left, e.pending + e.running, creations.running});
-#else
-		const auto     done = static_cast<uint32_t>(e.finished - notice_base);
-		const uint32_t todo = left;
-#endif
-		PrecompileNotice notice {.visible          = true,
-		                         .state            = *state,
-		                         .done             = done,
-		                         .total            = done + todo,
-		                         .shaders          = *state == PrecompileNoticeState::Waiting ? 0u : e.shaders,
-		                         .waited_pipelines = *state == PrecompileNoticeState::Compiling ? slow : stall.threads,
-		                         .seconds_waited   = *state == PrecompileNoticeState::Compiling
-		                                                 ? static_cast<uint32_t>(creations.longest)
-		                                                 : static_cast<uint32_t>(seconds(now - (stall.threads != 0 ? stall.since : stall_since)))};
-#if defined(ANYPS5_KYTY)
-		if (stall.threads != 0 && stall.hash != 0) {
-			notice.waiting_hash     = stall.hash;
-			notice.waiting_seconds  = static_cast<uint32_t>(seconds(now - stall.hash_since));
-		}
-#endif
-		ShowPrecompileNotice(notice);
+		ShowPrecompileNotice(*notice);
 	}
 	HidePrecompileNotice();
 	HideManifestProgress();

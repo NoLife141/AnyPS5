@@ -90,6 +90,10 @@ void ProgramWaits() {
 	     "a known program without any recipe");
 	Same(DescribeProgramWait({.compute = true, .known = -1}), "generic-not-prepared:code-store-unread",
 	     "a program met before the code store is read");
+	Same(DescribeProgramWait({.compute = true, .known = ProgramWaitFacts::CodeStoreEmpty}),
+	     "unknown-program:code-store-empty", "a program met while the code store read at startup holds nothing");
+	Same(DescribeProgramWait({.draw = GenericServe::NoModule, .known = ProgramWaitFacts::CodeStoreEmpty, .calls = true}),
+	     "unknown-program:code-store-empty", "an empty code store names the wait before the calls of the program");
 	Same(DescribeProgramWait({.compute = true, .other_keys = "rs", .known = 1}), "other-key:rs",
 	     "recipes under the run-time sampler key only");
 	Same(DescribeProgramWait({.compute = true, .recipe_refusal = "specialization_does_not_fit", .other_keys = "rs", .known = 1}),
@@ -139,7 +143,7 @@ void StallWaits() {
 	Same(DescribeStallWait({.draw = GenericServe::PipelineMissing, .route = "linked fs=queued pr=ready"}),
 	     "library-missing:generic-pipeline+fs", "the generic pipeline missing for the render state");
 	Same(DescribeStallWait({.draw = GenericServe::Unbound, .route = "linked fs=queued pr=queued"}),
-	     "generic-unbound:exact-stages-prepared+pr+fs", "prepared exact stages after an unbound generic form");
+	     "generic-unbound:exact-stages-at-draw+pr+fs", "exact stages built at the draw after an unbound generic form");
 	Same(DescribeStallWait({.draw = GenericServe::NoModule, .generic_refusal = "formatted_buffer_written",
 	                        .route = "linked fs=queued pr=ready"}),
 	     "generic-refused:formatted_buffer_written", "prepared exact stages of a refused generic form");

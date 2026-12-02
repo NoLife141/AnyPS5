@@ -102,12 +102,12 @@ struct TableRoleSide {
 struct RenderExecutor::TableVariant {
 	uint64_t                       state          = 0;
 	const PipelineCache::Pipeline* pipeline       = nullptr;
-	bool                           fetch_embedded = false;
 	bool                           refused        = false;
 	uint32_t                       colors         = 0;
 	bool                           has_depth      = false;
 	bool                           has_stencil    = false;
 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> mapping {};
+	std::array<uint32_t, ShaderDrawWords::Max>                                draw_words {};
 };
 
 template <typename T>
@@ -1946,6 +1946,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	ShaderRecompiler::IR::PushData push_data;
 	uint32_t                       push_dwords = 0;
+	auto draw_words = variant.draw_words;
+	if (direct == nullptr || direct->indirect) draw_words[ShaderDrawWords::Flags] |= ShaderDrawWords::Indirect;
 	for (uint32_t st = 0; st < stages; ++st) {
 		const auto& program  = *pair.programs[st];
 		const auto& bindings = program.bindings;
@@ -1960,6 +1962,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 				push_data.dwords[bindings.push_data_start_dword + bindings.MipStatsDword() + i] = table.lod_stats[i];
 		push_data.dwords[bindings.push_data_start_dword + bindings.TableBlockDword()]     = static_cast<uint32_t>(blocks[st]);
 		push_data.dwords[bindings.push_data_start_dword + bindings.TableBlockDword() + 1] = static_cast<uint32_t>(blocks[st] >> 32u);
+		std::copy_n(draw_words.begin(), std::min(bindings.draw_word_count, ShaderDrawWords::Max),
+		            push_data.dwords.begin() + bindings.push_data_start_dword + bindings.DrawWordDword());
 	}
 	if (push_dwords != 0)
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, push_dwords * sizeof(uint32_t),
@@ -1969,20 +1973,12 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	if (!same_index) vk_buffer.bindIndexBuffer(indices.first->Handle(), indices.second, index_type);
 	if (direct != nullptr && !vertex_arguments) {
-		const auto& vertex = *pair.programs[0];
-		const auto  word   = [&](int32_t sgpr) {
-			const auto index = int64_t {sgpr} - vertex.user_data_base;
-			return index >= 0 && index < static_cast<int64_t>(user_data[0].size()) ? user_data[0][index] : 0u;
-		};
-		const uint32_t index_offset   = buffer.GetUserConfig().GetIndexOffset();
-		const uint32_t vertex_offset  = variant.fetch_embedded && index_offset == 0 ? word(vertex.info.vertex_offset_sgpr)
-		                                                                            : index_offset;
-		const uint32_t first_instance = variant.fetch_embedded ? word(vertex.info.instance_offset_sgpr) : 0u;
+		const uint32_t vertex_offset = buffer.GetUserConfig().GetIndexOffset();
 		if (indexed)
 			vk_buffer.drawIndexed(direct->index_count, direct->instance_count, 0,
-			                      static_cast<int32_t>(vertex_offset) + direct->base_vertex, first_instance);
+			                      static_cast<int32_t>(vertex_offset) + direct->base_vertex, 0);
 		else
-			vk_buffer.draw(direct->index_count, direct->instance_count, vertex_offset, first_instance);
+			vk_buffer.draw(direct->index_count, direct->instance_count, vertex_offset, 0);
 	}
 	for (uint32_t group = 0; group < groups; ++group) {
 		if (vertex_arguments)
@@ -2335,7 +2331,9 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 	variant->colors         = rendering.num_color_attachments;
 	variant->has_depth      = rendering.depth_stencil_attachment.has_depth;
 	variant->has_stencil    = rendering.depth_stencil_attachment.has_stencil;
-	variant->fetch_embedded = state.vertex_info[0].has_dynamic_vertex_fetch;
+	variant->draw_words =
+	    ShaderDrawWords::Of(state.ps_active ? &state.ps_input_info : nullptr, &state.vertex_info[0]);
+	variant->draw_words[ShaderDrawWords::Flags] &= ~ShaderDrawWords::Indirect;
 	NativeXprCaptureState(state, rendering, table.store_state, dynamic_state);
 }
 

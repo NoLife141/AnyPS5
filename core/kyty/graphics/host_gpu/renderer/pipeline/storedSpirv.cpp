@@ -6,6 +6,15 @@
 #include "common/logging/log.h"
 
 #include <fmt/format.h>
+#include <xxhash.h>
+#include <zstd.h>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#include <unordered_map>
 
 namespace Libs::Graphics {
 
@@ -14,7 +23,13 @@ namespace {
 constexpr uint32_t SpirvMagic        = 0x07230203u;
 constexpr uint32_t SpirvHeaderWords  = 5;
 constexpr uint32_t OpEntryPoint      = 15;
+constexpr uint32_t OpTypeInt         = 21;
+constexpr uint32_t OpConstant        = 43;
+constexpr uint32_t OpConstantNull    = 46;
 constexpr uint32_t OpDecorate        = 71;
+constexpr uint32_t OpSelect          = 169;
+constexpr uint32_t OpINotEqual       = 171;
+constexpr uint32_t OpBitwiseAnd      = 199;
 constexpr uint32_t DecorationSet     = 34;
 constexpr uint32_t ExecutionFragment = 4;
 
@@ -50,14 +65,119 @@ std::vector<uint32_t> FragmentStageSpirv(std::span<const uint32_t> code) {
 	return moved;
 }
 
+std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uint32_t> code) {
+	if (code.size() < SpirvHeaderWords || code[0] != SpirvMagic) return {};
+	const uint32_t bound = code[3];
+	if (bound == 0 || bound > (1u << 24u)) return {};
+
+	struct BinaryOperands {
+		uint32_t first  = 0;
+		uint32_t second = 0;
+	};
+	struct SelectInfo {
+		uint32_t condition = 0;
+		uint32_t on_true   = 0;
+	};
+
+	uint32_t                   u32_type = 0;
+	std::vector<uint8_t>       is_zero(bound, 0);
+	std::vector<uint32_t>      nonzero_of(bound, 0);
+	std::vector<SelectInfo>    select_def(bound);
+	std::vector<BinaryOperands> and_def(bound);
+	std::unordered_map<size_t, uint32_t> matches;
+
+	const bool valid = ForEachInstruction(code, [&](size_t at, uint32_t opcode, uint32_t count) {
+		if (opcode == OpTypeInt && count == 4 && code[at + 2] == 32 && code[at + 3] == 0) {
+			if (u32_type == 0) u32_type = code[at + 1];
+			return;
+		}
+		if (u32_type == 0) return;
+		if (opcode == OpConstant && count == 4 && code[at + 1] == u32_type && code[at + 3] == 0) {
+			const uint32_t id = code[at + 2];
+			if (id < bound) is_zero[id] = 1;
+			return;
+		}
+		if (opcode == OpConstantNull && count == 3 && code[at + 1] == u32_type) {
+			const uint32_t id = code[at + 2];
+			if (id < bound) is_zero[id] = 1;
+			return;
+		}
+		if (opcode == OpINotEqual && count == 5) {
+			const uint32_t id = code[at + 2];
+			const uint32_t a  = code[at + 3];
+			const uint32_t b  = code[at + 4];
+			if (id < bound && a < bound && b < bound) {
+				if (is_zero[a] && !is_zero[b]) {
+					nonzero_of[id] = b;
+				} else if (is_zero[b] && !is_zero[a]) {
+					nonzero_of[id] = a;
+				}
+			}
+			return;
+		}
+		if (opcode == OpBitwiseAnd && count == 5 && code[at + 1] == u32_type) {
+			const uint32_t id = code[at + 2];
+			const uint32_t a  = code[at + 3];
+			const uint32_t b  = code[at + 4];
+			if (id < bound && a < bound && b < bound) and_def[id] = {a, b};
+			return;
+		}
+		if (opcode == OpSelect && count == 6 && code[at + 1] == u32_type) {
+			const uint32_t id   = code[at + 2];
+			const uint32_t cond = code[at + 3];
+			const uint32_t obj1 = code[at + 4];
+			const uint32_t obj2 = code[at + 5];
+			if (id >= bound || cond >= bound || obj1 >= bound || obj2 >= bound) return;
+			if (obj2 != 0 && nonzero_of[cond] == obj2) {
+				const auto& ab   = and_def[obj1];
+				uint32_t    mask = 0;
+				if (ab.first == obj2) {
+					mask = ab.second;
+				} else if (ab.second == obj2) {
+					mask = ab.first;
+				}
+				if (mask != 0 && mask < bound) {
+					if (select_def[mask].condition == cond && select_def[mask].on_true != 0) {
+						mask = select_def[mask].on_true;
+					}
+					matches.emplace(at, mask);
+					and_def[id] = {obj2, mask};
+					return;
+				}
+			}
+			select_def[id] = {cond, obj1};
+		}
+	});
+	if (!valid || matches.empty()) return {};
+
+	std::vector<uint32_t> rewritten;
+	rewritten.reserve(code.size() - matches.size());
+	rewritten.insert(rewritten.end(), code.begin(), code.begin() + SpirvHeaderWords);
+	(void)ForEachInstruction(code, [&](size_t at, uint32_t, uint32_t count) {
+		if (const auto found = matches.find(at); found != matches.end()) {
+			rewritten.push_back((5u << 16u) | OpBitwiseAnd);
+			rewritten.push_back(u32_type);
+			rewritten.push_back(code[at + 2]);
+			rewritten.push_back(code[at + 5]);
+			rewritten.push_back(found->second);
+			return;
+		}
+		const auto begin = code.begin() + static_cast<std::ptrdiff_t>(at);
+		rewritten.insert(rewritten.end(), begin, begin + static_cast<std::ptrdiff_t>(count));
+	});
+	return rewritten;
+}
+
 bool SplitDescriptorSets(const GraphicContext& graphics) {
 	return graphics.pipeline_library_enabled;
 }
 
 vk::ShaderModule CompileStageSPV(std::span<const uint32_t> code, vk::Device device, bool split) {
-	if (!split) return CompileSPV(code, device);
-	const auto fragment = FragmentStageSpirv(code);
-	return CompileSPV(fragment.empty() ? code : std::span<const uint32_t>(fragment), device);
+	const auto                    simplified = SimplifyRedundantActiveMaskSelectSpirv(code);
+	const std::span<const uint32_t> active = simplified.empty() ? code : std::span<const uint32_t>(simplified);
+	if (!split) return CompileSPV(active, device);
+	const auto fragment = FragmentStageSpirv(active);
+	return CompileSPV(fragment.empty() ? active : std::span<const uint32_t>(fragment), device);
 }
 
 std::shared_ptr<const StoreFile> StoreFile::Open(const std::filesystem::path& path) {
@@ -74,6 +194,77 @@ bool StoreFile::Read(uint64_t offset, std::span<uint8_t> bytes) const {
 	return read == bytes.size();
 }
 
+namespace {
+
+constexpr uint64_t SpillAlignment = 4096;
+
+bool DecodeSpilled(std::span<const uint8_t> frame, uint64_t checksum, bool, std::vector<uint32_t>& spirv) {
+	if (XXH3_64bits(frame.data(), frame.size()) != checksum) return false;
+	const auto size = ZSTD_getFrameContentSize(frame.data(), frame.size());
+	if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size % sizeof(uint32_t) != 0) return false;
+	spirv.resize(size / sizeof(uint32_t));
+	const auto written = ZSTD_decompress(spirv.data(), size, frame.data(), frame.size());
+	return !ZSTD_isError(written) && written == size;
+}
+
+}
+
+#if defined(__linux__)
+std::shared_ptr<SpirvSpill> SpirvSpill::Open(const std::filesystem::path& directory) {
+	const int fd = open(directory.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+	if (fd < 0) return nullptr;
+	return std::make_shared<SpirvSpill>(fd);
+}
+
+SpirvSpill::~SpirvSpill() {
+	if (m_fd >= 0) close(m_fd);
+}
+
+std::shared_ptr<StoredSpirv> SpirvSpill::Keep(std::span<const uint32_t> spirv, bool split) {
+	if (spirv.empty()) return nullptr;
+	std::vector<uint8_t> frame(ZSTD_compressBound(spirv.size_bytes()));
+	const auto size = ZSTD_compress(frame.data(), frame.size(), spirv.data(), spirv.size_bytes(), 1);
+	if (ZSTD_isError(size) || size > UINT32_MAX) return nullptr;
+	const auto reserved = (size + SpillAlignment - 1) / SpillAlignment * SpillAlignment;
+	const auto offset   = m_end.fetch_add(reserved, std::memory_order_relaxed);
+	for (size_t done = 0; done < size;) {
+		const auto written = pwrite(m_fd, frame.data() + done, size - done, static_cast<off_t>(offset + done));
+		if (written <= 0) return nullptr;
+		done += static_cast<size_t>(written);
+	}
+	static_cast<void>(sync_file_range(m_fd, static_cast<off_t>(offset), static_cast<off_t>(size),
+	                                  SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER));
+	static_cast<void>(posix_fadvise(m_fd, static_cast<off_t>(offset), static_cast<off_t>(reserved), POSIX_FADV_DONTNEED));
+	return std::make_shared<StoredSpirv>(shared_from_this(), offset, static_cast<uint32_t>(size),
+	                                     XXH3_64bits(frame.data(), size), &DecodeSpilled, split);
+}
+
+bool SpirvSpill::Read(uint64_t offset, std::span<uint8_t> bytes) const {
+	for (size_t done = 0; done < bytes.size();) {
+		const auto read = pread(m_fd, bytes.data() + done, bytes.size() - done, static_cast<off_t>(offset + done));
+		if (read <= 0) return false;
+		done += static_cast<size_t>(read);
+	}
+	const auto reserved = (bytes.size() + SpillAlignment - 1) / SpillAlignment * SpillAlignment;
+	static_cast<void>(posix_fadvise(m_fd, static_cast<off_t>(offset), static_cast<off_t>(reserved), POSIX_FADV_DONTNEED));
+	return true;
+}
+#else
+std::shared_ptr<SpirvSpill> SpirvSpill::Open(const std::filesystem::path&) {
+	return nullptr;
+}
+
+SpirvSpill::~SpirvSpill() = default;
+
+std::shared_ptr<StoredSpirv> SpirvSpill::Keep(std::span<const uint32_t>, bool) {
+	return nullptr;
+}
+
+bool SpirvSpill::Read(uint64_t, std::span<uint8_t>) const {
+	return false;
+}
+#endif
+
 vk::ShaderModule StoredSpirv::Acquire(vk::Device device) {
 	std::scoped_lock lock(m_mutex);
 	if (m_users != 0) {
@@ -82,8 +273,8 @@ vk::ShaderModule StoredSpirv::Acquire(vk::Device device) {
 	}
 	std::vector<uint8_t>  frame(m_size);
 	std::vector<uint32_t> spirv;
-	if (m_file == nullptr || m_decode == nullptr || !m_file->Read(m_offset, frame) ||
-	    !m_decode(frame, m_checksum, m_plain, spirv)) {
+	const bool read = m_spill != nullptr ? m_spill->Read(m_offset, frame) : m_file != nullptr && m_file->Read(m_offset, frame);
+	if (m_decode == nullptr || !read || !m_decode(frame, m_checksum, m_plain, spirv)) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "Shader cache: the stored module at offset {} could not be read again from the shader store\n", m_offset));
 		return nullptr;

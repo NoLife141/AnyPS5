@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -67,6 +68,7 @@ struct ManifestPipeline {
 	GraphicsPipelineKey key {};
 	ManifestFloatModes  float_modes {};
 	bool from_assets = false;
+	bool pre_rasterization_library = false;
 };
 
 struct PipelineManifest {
@@ -77,7 +79,22 @@ struct PipelineManifest {
 
 bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std::filesystem::path> images,
                           std::ostream& code_store,
-                          std::ostream& creation_records, std::ostream& shipped_recipes, std::ostream& report);
+                          std::ostream& creation_records, std::ostream& shipped_recipes, std::ostream& report,
+                          uint32_t threads = 0);
+
+[[nodiscard]] std::optional<ShaderRecompiler::ShaderSource> PrepareManifestShader(
+    const ManifestModule& record, std::span<const uint32_t> code,
+    const ShaderRecompiler::CompileOptions& options, std::string& refusal);
+[[nodiscard]] bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
+                                                 const ShaderRecompiler::IR::ResourcePlan& plan,
+                                                 ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                                 std::string& refusal);
+void FinishManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
+                                  bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                  ShaderRecompiler::IR::ResourceSpecialization* addressed = nullptr);
+void NormalizeManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
+                                     bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                     ShaderRecompiler::IR::ResourceSpecialization* addressed = nullptr);
 
 void NormalizeManifestInput(ManifestModule& module);
 
@@ -88,6 +105,9 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest,
 [[nodiscard]] uint64_t ManifestModuleIdentity(const ManifestModule&     module,
                                               std::span<const uint32_t> static_state);
 [[nodiscard]] uint64_t ManifestPipelineIdentity(const ManifestPipeline& pipeline);
+[[nodiscard]] bool           ManifestHasGenericForm(const ManifestModule& module);
+[[nodiscard]] ManifestModule ManifestGenericForm(const ManifestModule& module);
+[[nodiscard]] bool           ManifestServedByGenericForm(const ManifestModule& module);
 void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
                          std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
                          PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
@@ -104,7 +124,7 @@ struct ComputeRecipeVariant {
     const ShaderComputeInputInfo&             base_input,
     const ShaderRecompiler::IR::Program&      program,
     const ShaderRecompiler::IR::ResourcePlan& plan,
-    std::span<const ManifestModule>           signatures);
+    std::span<const ManifestModule>           recorded);
 
 }
 

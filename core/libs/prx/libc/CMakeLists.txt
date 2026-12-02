@@ -263,6 +263,8 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxPlainMutex.cpp
 )
 
+set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/RunReport.cpp TARGET_DIRECTORY libc APPEND PROPERTY INCLUDE_DIRECTORIES "${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}")
+
 find_package(Git QUIET)
 set(runReportRevisionRoot ${CMAKE_CURRENT_BINARY_DIR}/run_report_generated)
 add_custom_target(run_report_revision
@@ -364,7 +366,7 @@ endif()
 
 if(BUILD_TESTING)
     add_test_executable(run_report_tests ${LIBS_INCLUDE_DIR}/tests/RunReport.cpp)
-    target_include_directories(run_report_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_include_directories(run_report_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(run_report_tests PRIVATE libc)
     if(WIN32)
         target_link_libraries(run_report_tests PRIVATE shell32)
@@ -2904,6 +2906,11 @@ if(MINGW)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
             PASS_REGULAR_EXPRESSION "kept failure report ran[^~]*aborting[^~]*SIGABRT. on thread[^~]*all threads:"
             FAIL_REGULAR_EXPRESSION "kept failure report ran[^~]*kept failure report ran")
+        add_test(NAME windows_crash_repeated_fatal COMMAND windows_backtrace_report_tests repeat-fatal)
+        set_tests_properties(windows_crash_repeated_fatal PROPERTIES TIMEOUT 20
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
+            PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc000001d[^~]*repeated fatal exceptions reached the next handler"
+            FAIL_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc000001d[^~]*FATAL: unhandled exception 0xc000001d")
         add_test(NAME windows_crash_stack_words COMMAND windows_backtrace_report_tests fault)
         set_tests_properties(windows_crash_stack_words PROPERTIES TIMEOUT 20
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;APS5_CRASH_STACK_BYTES=set:2048"

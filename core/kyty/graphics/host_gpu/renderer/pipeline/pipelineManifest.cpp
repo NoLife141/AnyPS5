@@ -94,26 +94,23 @@ bool* Deferrable(bool* deferred) {
 	return t_manifest_worker && !t_manifest_compiling ? deferred : nullptr;
 }
 
-void NoteRecordedTables(std::unordered_map<uint64_t, std::vector<uint32_t>>& recorded_tables,
-                        uint64_t                                             program_hash,
-                        const ShaderRecompiler::IR::ResourceSpecialization&  specialization) {
-	constexpr uint32_t HeapTableFloor = ShaderRecompiler::IR::MaxIndirectDescriptorProbes / 2u;
-	const auto&        images         = specialization.images;
-	size_t             needed         = 0;
-	for (size_t i = 0; i < images.size(); ++i) {
-		const auto& image = images[i];
-		if (image.table_capacity != 0u || (image.heap && image.indirect_root == i)) needed = i + 1u;
+void SpillShaderModules(vk::Device device, SpirvSpill& spill, bool split, ShaderModule& module,
+                        std::span<const uint32_t> spirv, std::span<const uint32_t> plain_spirv) {
+	auto stored = spill.Keep(spirv, split);
+	if (stored == nullptr) return;
+	std::shared_ptr<ShaderModule> plain;
+	if (module.plain != nullptr) {
+		auto plain_stored = spill.Keep(plain_spirv, split);
+		if (plain_stored == nullptr) return;
+		plain         = std::make_shared<ShaderModule>(*module.plain);
+		plain->module = nullptr;
+		plain->stored = std::move(plain_stored);
+		device.destroyShaderModule(module.plain->module, nullptr);
+		module.plain = std::move(plain);
 	}
-	if (needed == 0u) return;
-	auto& tables = recorded_tables[program_hash];
-	if (tables.size() < needed) tables.resize(needed, 0u);
-	for (size_t i = 0; i < needed; ++i) {
-		const auto&    image = images[i];
-		const uint32_t cap   = image.table_capacity != 0u
-		                           ? image.table_capacity
-		                           : (image.heap && image.indirect_root == i ? HeapTableFloor : 0u);
-		tables[i]            = std::max(tables[i], cap);
-	}
+	device.destroyShaderModule(module.module, nullptr);
+	module.module = nullptr;
+	module.stored = std::move(stored);
 }
 
 struct ManifestCpuCounters {
@@ -307,6 +304,7 @@ struct PipelineCache::ManifestState {
 	std::filesystem::file_time_type       shared_time {};
 	std::unordered_map<uint64_t, uint32_t> warm_index;
 	std::unordered_set<uint64_t>          warm_pipeline_ids;
+	std::unordered_map<uint64_t, uint32_t> warm_pipeline_slots;
 	std::unordered_set<uint64_t>          warm_layout_keys;
 
 	std::mutex mutex;
@@ -339,12 +337,29 @@ struct PipelineCache::ManifestState {
 	std::vector<uint8_t>               module_failed;
 	std::vector<std::string>           module_failure;
 	std::unordered_map<uint64_t, std::string> refused_generics;
-	std::unordered_map<uint64_t, std::vector<uint32_t>> recorded_tables;
 	std::unordered_map<uint64_t, std::string> refused_recipes;
+	uint32_t                                  adding_records = 0;
+	std::vector<std::pair<ManifestModule, std::vector<uint32_t>>> deferred_sampler_forms;
 	std::unordered_multimap<uint64_t, uint32_t> sampler_plan_modules;
 	std::unordered_set<uint64_t>       known_code;
 	bool                               known_code_read = false;
 	std::vector<uint8_t>               module_refused;
+	enum class Hold : uint8_t { None, Held, Superseded, Released };
+	std::vector<uint32_t>              module_generic;
+	std::vector<Hold>                  module_hold;
+	std::vector<uint32_t>              held_open;
+	std::vector<uint8_t>               held_wanted;
+	std::vector<std::vector<uint32_t>> generic_pipelines;
+	std::vector<std::vector<uint32_t>> generic_exacts;
+	std::vector<uint8_t>               pipeline_open;
+	std::vector<uint8_t>               pipeline_decisions;
+	enum class Outcome : uint8_t { Unknown, Created, Absent };
+	static constexpr uint32_t          RestoredPipeline = ManifestNoStage - 1;
+	std::vector<Outcome>               pipeline_outcome;
+	std::vector<std::vector<uint32_t>> upgrade_waiters;
+	std::vector<uint8_t>               upgrade_deferred;
+	uint32_t                           superseded_modules   = 0;
+	uint32_t                           superseded_pipelines = 0;
 	std::vector<std::vector<uint32_t>> module_pipelines;
 	std::vector<uint8_t>               missing_modules;
 	std::vector<uint32_t>              module_rank;
@@ -370,6 +385,7 @@ struct PipelineCache::ManifestState {
 	uint32_t                              pipelines_failed = 0;
 	uint32_t                              generic_refused  = 0;
 	uint32_t                              pipelines_skipped = 0;
+	uint32_t                              pre_rasterization_requests = 0;
 	uint32_t                              promoted_jobs     = 0;
 	size_t                                restored_graphics = 0;
 	uint32_t                              compute          = 0;
@@ -385,6 +401,11 @@ struct PipelineCache::ManifestState {
 	PrecompileMean                        module_time;
 	PrecompileMean                        pipeline_time;
 
+	std::condition_variable   workers_done;
+	size_t                    workers_active     = 0;
+	bool                      code_thread_active = false;
+	bool                      watcher_active     = false;
+	bool                      saver_active       = false;
 	std::vector<std::jthread> threads;
 	std::jthread              saver;
 
@@ -418,9 +439,55 @@ struct PipelineCache::ManifestState {
 	ManifestCompileQueue<DeferredCompile> compile_queue {
 	    ManifestAdmission::PlayingDriverJobsLimit() - ManifestAdmission::PromotedDriverJobs,
 	    ManifestAdmission::PromotedDriverJobs};
-	uint32_t                     deferred_compiles = 0;
-	uint32_t                     first_use_loads   = 0;
-	std::unordered_set<uint64_t> uncached_compute;
+	uint32_t                            deferred_compiles    = 0;
+	uint32_t                            first_use_loads      = 0;
+	std::unordered_set<uint64_t>        uncached_compute;
+	const std::deque<AsyncPipelineJob>* restore_jobs         = nullptr;
+	bool                                defer_before_lookups = false;
+	uint32_t                            active_lookups       = 0;
+
+	struct ScopedLookup {
+		ManifestState* state = nullptr;
+
+		explicit ScopedLookup(ManifestState& target, bool already_locked = false) : state(&target) {
+			if (already_locked) {
+				++state->active_lookups;
+			} else {
+				std::scoped_lock lock(state->mutex);
+				++state->active_lookups;
+			}
+		}
+
+		~ScopedLookup() {
+			if (state == nullptr) return;
+			std::scoped_lock lock(state->mutex);
+			if (state->active_lookups != 0 && --state->active_lookups == 0 && !state->compile_queue.Empty()) {
+				state->available.notify_all();
+			}
+		}
+
+		ScopedLookup(const ScopedLookup&)            = delete;
+		ScopedLookup& operator=(const ScopedLookup&) = delete;
+	};
+
+	[[nodiscard]] bool HasPendingLookups() const {
+		return defer_before_lookups &&
+		       ((restore_jobs != nullptr && !restore_jobs->empty()) || !large_compute.empty() ||
+		        !pipeline_jobs.empty() || active_lookups != 0);
+	}
+
+	struct TranslatingShape {
+		uint32_t                                     owner = 0;
+		bool                                         guest_traversal = false;
+		ProgramKey                                   key;
+		uint32_t                                     push_data_cursor = 0;
+		std::vector<uint32_t>                        function_code;
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+	};
+	std::unordered_set<ProgramKey, ProgramKeyHash> translating_programs;
+	std::unordered_map<ProgramKey, std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan>, ProgramKeyHash>
+	                              translated_plans;
+	std::vector<TranslatingShape> translating_shapes;
 
 	void Defer(DeferredCompile job) {
 		std::scoped_lock lock(mutex);
@@ -436,7 +503,8 @@ struct PipelineCache::ManifestState {
 	}
 
 	[[nodiscard]] std::optional<size_t> NextBackgroundCompile() const {
-		return compile_queue.NextBackground();
+		if (!admission.Playing() && HasPendingLookups()) return std::nullopt;
+		return compile_queue.NextBackground(!admission.Playing());
 	}
 
 	std::optional<ManifestStartupWait> startup_wait;
@@ -555,7 +623,7 @@ struct PipelineCache::ManifestState {
 				admission.Withdraw(caller);
 				unpark();
 			}
-			if (deferred != nullptr && !urgent && admission.Playing()) {
+			if (deferred != nullptr && !urgent && (admission.Playing() || (driver && HasPendingLookups()))) {
 				*deferred = true;
 				leave();
 				return {};
@@ -621,7 +689,7 @@ struct PipelineCache::ManifestState {
 		for (size_t i = 0; i < stages.size(); ++i) {
 			if (pipeline.stages[i] != ManifestPipeline::NoStage) stages[i] = modules[pipeline.stages[i]];
 		}
-		if (pipeline.plain_pixel && stages[3] != nullptr) stages[3] = stages[3]->plain.get();
+		if (pipeline.plain_pixel && stages[3] != nullptr && stages[3]->plain != nullptr) stages[3] = stages[3]->plain.get();
 		return stages;
 	}
 
@@ -711,6 +779,154 @@ struct PipelineCache::ManifestState {
 			                                                : value.second > words(job);
 		                     }),
 		    index);
+	}
+
+	[[nodiscard]] uint32_t ModulesDone() const { return built + found + failed + generic_refused + superseded_modules; }
+
+	[[nodiscard]] uint32_t PipelinesDone() const {
+		return pipelines + pipelines_known + pipelines_failed + pipelines_skipped + superseded_pipelines +
+		       pre_rasterization_requests;
+	}
+
+	[[nodiscard]] bool Runnable(uint32_t index) const {
+		return module_hold[index] != Hold::Held && module_hold[index] != Hold::Superseded;
+	}
+
+	[[nodiscard]] bool GenericDecided(uint32_t generic) const {
+		return modules[generic] != nullptr || module_failed[generic] != 0 || module_refused[generic] != 0;
+	}
+
+	struct Upgrade {
+		bool     superseded = false;
+		uint32_t pending    = ManifestNoStage;
+	};
+
+	[[nodiscard]] std::array<uint32_t, 4> UpgradedStages(const ManifestPipeline& pipeline) const {
+		return GenericStageUpgrade(pipeline.stages, module_generic,
+		                           [&](uint32_t generic) { return modules[generic] != nullptr; });
+	}
+
+	[[nodiscard]] Upgrade UpgradeOf(const ManifestPipeline& pipeline) const {
+		const auto upgraded = UpgradedStages(pipeline);
+		if (upgraded == pipeline.stages) return {};
+		auto replaced   = pipeline;
+		replaced.stages = upgraded;
+		const auto slot = warm_pipeline_slots.find(ManifestPipelineIdentity(replaced));
+		if (slot == warm_pipeline_slots.end()) return {};
+		if (slot->second == RestoredPipeline) return {.superseded = true};
+		switch (pipeline_outcome[slot->second]) {
+			case Outcome::Created: return {.superseded = true};
+			case Outcome::Unknown: return {.pending = slot->second};
+			case Outcome::Absent: break;
+		}
+		return {};
+	}
+
+	void ResolvePipeline(uint32_t index, bool created) {
+		if (index >= pipeline_outcome.size() || pipeline_outcome[index] != Outcome::Unknown) return;
+		pipeline_outcome[index] = created ? Outcome::Created : Outcome::Absent;
+		const auto waiters      = std::exchange(upgrade_waiters[index], {});
+		for (const auto waiting: waiters) {
+			if (--pipeline_open[waiting] == 0) SettleDecidedPipeline(waiting);
+		}
+		if (!waiters.empty()) available.notify_all();
+	}
+
+	void ResolveIfSettled(uint32_t index) {
+		const auto missing = missing_modules[index];
+		if (missing == ManifestPipelineSkipped || missing == ManifestPipelineFailed) ResolvePipeline(index, false);
+	}
+
+	void ReviveExact(uint32_t exact) {
+		module_hold[exact] = Hold::Held;
+		--superseded_modules;
+		if (startup && startup_done != 0) --startup_done;
+		const auto& module = warm_modules[exact];
+		for (const auto hash: {module.code_hash, module.back_hash}) {
+			if (hash == 0) continue;
+			auto& entry = code[hash];
+			++entry.readers;
+			if ((entry.mapped && entry.words != nullptr) || std::ranges::find(entry.waiting, exact) != entry.waiting.end()) {
+				continue;
+			}
+			entry.mapped = false;
+			entry.waiting.push_back(exact);
+			++missing_code[exact];
+		}
+	}
+
+	void DecideExact(uint32_t exact) {
+		if (module_hold[exact] != Hold::Held || held_open[exact] != 0) return;
+		const auto generic = module_generic[exact];
+		if (!GenericDecided(generic)) return;
+		if (modules[generic] == nullptr || held_wanted[exact] != 0) {
+			module_hold[exact] = Hold::Released;
+			if (missing_code[exact] == 0) QueueModule(exact);
+			return;
+		}
+		module_hold[exact] = Hold::Superseded;
+		++superseded_modules;
+		if (startup) ++startup_done;
+		const auto& module = warm_modules[exact];
+		for (const auto hash: {module.code_hash, module.back_hash}) {
+			if (hash == 0) continue;
+			auto& entry = code.at(hash);
+			if (entry.readers != 0 && --entry.readers == 0) entry.words = nullptr;
+		}
+	}
+
+	void WaitForUpgrade(uint32_t index, uint32_t upgrade) {
+		++pipeline_open[index];
+		upgrade_waiters[upgrade].push_back(index);
+		if (std::exchange(upgrade_deferred[index], 1) != 0) return;
+		const auto& pipeline = warm_pipelines[index];
+		const auto  upgraded = UpgradedStages(pipeline);
+		for (size_t slot = 0; slot < pipeline.stages.size(); ++slot) {
+			const auto stage = pipeline.stages[slot];
+			if (stage == ManifestPipeline::NoStage || module_hold[stage] != Hold::Held || upgraded[slot] != stage) continue;
+			--held_open[stage];
+			held_wanted[stage] = 1;
+			DecideExact(stage);
+		}
+	}
+
+	void SettleDecidedPipeline(uint32_t index) {
+		const auto& pipeline = warm_pipelines[index];
+		const auto  upgrade  = UpgradeOf(pipeline);
+		if (upgrade.pending != ManifestNoStage) {
+			WaitForUpgrade(index, upgrade.pending);
+			return;
+		}
+		const bool superseded = upgrade.superseded;
+		const auto upgraded   = UpgradedStages(pipeline);
+		for (size_t slot = 0; slot < pipeline.stages.size(); ++slot) {
+			const auto stage = pipeline.stages[slot];
+			if (stage == ManifestPipeline::NoStage || module_hold[stage] != Hold::Held) continue;
+			if (upgrade_deferred[index] != 0 && upgraded[slot] == stage) continue;
+			--held_open[stage];
+			if (!superseded) held_wanted[stage] = 1;
+			DecideExact(stage);
+		}
+		auto& missing = missing_modules[index];
+		if (superseded) {
+			if (SettleManifestStage(missing, ManifestStage::Refused).skipped > 0) {
+				++superseded_pipelines;
+				if (startup) ++startup_done;
+			}
+			ResolvePipeline(index, false);
+			return;
+		}
+		for (uint8_t i = 0; i < pipeline_decisions[index]; ++i) {
+			if (SettleManifestStage(missing, ManifestStage::Built).queue) QueuePipeline(index);
+		}
+		ResolveIfSettled(index);
+	}
+
+	void DecideGeneric(uint32_t generic) {
+		for (const auto index: std::exchange(generic_pipelines[generic], {})) {
+			if (--pipeline_open[index] == 0) SettleDecidedPipeline(index);
+		}
+		for (const auto exact: std::exchange(generic_exacts[generic], {})) DecideExact(exact);
 	}
 };
 
@@ -1028,7 +1244,8 @@ int PipelineCache::KnownProgram(uint64_t program) const {
 	    std::ranges::any_of(state.warm_modules, [&](const ManifestModule& module) { return module.ProgramHash() == program; })) {
 		return 1;
 	}
-	return state.known_code_read ? 0 : -1;
+	if (!state.known_code_read) return -1;
+	return state.known_code.empty() ? ProgramWaitFacts::CodeStoreEmpty : 0;
 }
 #endif
 
@@ -1083,7 +1300,7 @@ void PipelineCache::StartManifestWorkers() {
 		                                            m_restore_jobs.size());
 		const bool prepare_samplers = !state.sampler_plan_modules.empty();
 		state.startup_total += prepare_samplers ? 1u : 0u;
-		state.startup_done = state.found;
+		state.startup_done = state.found + state.superseded_modules + state.superseded_pipelines;
 		state.scanning.store(!state.code.empty() || prepare_samplers, std::memory_order_relaxed);
 		state.startup = state.startup_total != state.startup_done;
 		if (state.startup) {
@@ -1096,11 +1313,26 @@ void PipelineCache::StartManifestWorkers() {
 	if (prefer_translation) {
 		ManifestLog("Pipeline manifest: {} spare workers prefer ready module translations", workers - driver_workers);
 	}
-	for (size_t i = 0; i < workers; i++) {
-		state.threads.emplace_back([this, i, driver_workers, prefer_translation](const std::stop_token& stop) {
-			const bool allow_large = i < driver_workers;
-			ManifestWorker(stop, allow_large, prefer_translation && !allow_large);
-		});
+	{
+		std::scoped_lock lock(state.mutex);
+		for (size_t i = 0; i < workers; i++) {
+			state.threads.emplace_back([this, i, driver_workers, prefer_translation](const std::stop_token& stop) {
+				struct ActiveGuard {
+					ManifestState& state_ref;
+					~ActiveGuard() {
+						{
+							std::scoped_lock guard_lock(state_ref.mutex);
+							--state_ref.workers_active;
+						}
+						state_ref.workers_done.notify_all();
+					}
+				};
+				const ActiveGuard active_guard {*m_manifest};
+				const bool allow_large = i < driver_workers;
+				ManifestWorker(stop, allow_large, prefer_translation && !allow_large);
+			});
+			++state.workers_active;
+		}
 	}
 }
 
@@ -1233,68 +1465,13 @@ void PipelineCache::NoteStartupFirstUseLoad() {
 	++m_manifest->first_use_loads;
 }
 
-void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
-                         std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
-                         PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
-                         std::vector<uint32_t>* exact_map, std::vector<uint32_t>* generic_map) {
-	const auto add_module = [&](ManifestModule&& module) {
-		const auto [found, inserted] =
-		    module_index.try_emplace(ManifestModuleIdentity(module, StaticKey(module)), static_cast<uint32_t>(all.modules.size()));
-		if (inserted) all.modules.push_back(std::move(module));
-		return found->second;
-	};
-	const auto add_pipeline = [&](const ManifestPipeline& pipeline) {
-		const auto [found, inserted] =
-		    pipeline_index.try_emplace(ManifestPipelineIdentity(pipeline), static_cast<uint32_t>(all.pipelines.size()));
-		if (inserted) {
-			all.pipelines.push_back(pipeline);
-		} else if (MergeFloatModes(all.pipelines[found->second].float_modes, pipeline.float_modes).mixed) {
-			mixed_float_modes.insert(found->second);
-		}
-	};
-	std::vector<uint32_t> indices(loaded.modules.size());
-	std::vector<uint32_t> generic_indices(loaded.modules.size(), ManifestPipeline::NoStage);
-	for (size_t i = 0; i < loaded.modules.size(); i++) {
-		auto& module = loaded.modules[i];
-		if (host_input) host_input(module);
-		if (generic_forms && !module.generic_graphics &&
-		    (module.stage == ShaderType::Vertex || module.stage == ShaderType::Pixel || module.stage == ShaderType::Mesh)) {
-			ManifestModule generic {.stage            = module.stage,
-			                        .code_hash        = module.code_hash,
-			                        .back_hash        = module.back_hash,
-			                        .user_data_count  = module.user_data_count,
-			                        .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage),
-			                        .generic_graphics = true,
-			                        .input            = module.input};
-			generic_indices[i] = add_module(std::move(generic));
-		}
-		const bool generic = module.generic_graphics;
-		indices[i]         = add_module(std::move(module));
-		if (generic) generic_indices[i] = indices[i];
-	}
-	static_assert(ManifestNoStage == ManifestPipeline::NoStage);
-	for (auto& pipeline: loaded.pipelines) {
-		const auto projections = GenericStageProjections(pipeline.stages, indices, generic_indices);
-		for (auto& stage: pipeline.stages) {
-			if (stage != ManifestPipeline::NoStage) stage = indices[stage];
-		}
-		for (const auto& stages: projections) {
-			auto candidate        = pipeline;
-			candidate.stages      = stages;
-			candidate.from_assets = false;
-			add_pipeline(candidate);
-		}
-		add_pipeline(pipeline);
-	}
-	if (exact_map != nullptr) *exact_map = std::move(indices);
-	if (generic_map != nullptr) *generic_map = std::move(generic_indices);
-}
-
 void PipelineCache::OpenManifest() {
 	const bool warm   = Config::PipelineManifestEnabled();
 	const bool record = Config::PipelineManifestRecord() || warm;
 	const auto title  = PipelineCacheTitleId();
 	m_manifest.reset(new ManifestState());
+	m_manifest->restore_jobs         = &m_restore_jobs;
+	m_manifest->defer_before_lookups = !m_graphics.precache_rebuild_vulkan;
 	auto& state = *m_manifest;
 	const auto workers = ManifestWorkerCount();
 	state.admission.SetLimit(static_cast<uint32_t>(workers));
@@ -1424,24 +1601,48 @@ void PipelineCache::OpenManifest() {
 	if (files.empty()) {
 		ManifestLog("Pipeline manifest: none for {}", name);
 	}
+	if (const std::filesystem::path prepared = "_PipelineCache"; folders.back() != prepared) {
+		std::error_code error;
+		if (std::filesystem::exists(prepared / (stem + ".shared.kpm"), error) ||
+		    std::filesystem::exists(prepared / name, error)) {
+			ManifestLog("Pipeline manifest: ray tracing statistics keep their own cache in {}; the prepared cache in {} "
+			            "is not read, so its modules and libraries are built in game (KYTY_RT_STATS=0 to use it)",
+			            Common::PathToString(folders.back()), Common::PathToString(prepared));
+		}
+	}
 	if (record) {
 		state.record_path = folders.back() / name;
 		ManifestLog("Pipeline manifest: recording into {}",
 		            Common::PathToString(state.record_path));
-		state.saver = std::jthread([this](const std::stop_token& stop) {
+		{
+			std::scoped_lock lock(state.mutex);
+			state.saver_active = true;
+			state.saver = std::jthread([this](const std::stop_token& stop) {
+				struct ActiveGuard {
+					ManifestState& state_ref;
+					~ActiveGuard() {
+						{
+							std::scoped_lock guard_lock(state_ref.mutex);
+							state_ref.saver_active = false;
+						}
+						state_ref.workers_done.notify_all();
+					}
+				};
+				const ActiveGuard active_guard {*m_manifest};
 #if defined(__linux__)
-			pthread_setname_np(pthread_self(), "kytyManifestSav");
+				pthread_setname_np(pthread_self(), "kytyManifestSav");
 #endif
-			constexpr auto Period = std::chrono::seconds(30);
-			auto           next   = std::chrono::steady_clock::now() + Period;
-			while (!stop.stop_requested()) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(250));
-				if (std::chrono::steady_clock::now() >= next) {
-					SaveManifestRecording();
-					next = std::chrono::steady_clock::now() + Period;
+				constexpr auto Period = std::chrono::seconds(30);
+				auto           next   = std::chrono::steady_clock::now() + Period;
+				while (!stop.stop_requested()) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(250));
+					if (std::chrono::steady_clock::now() >= next) {
+						SaveManifestRecording();
+						next = std::chrono::steady_clock::now() + Period;
+					}
 				}
-			}
-		});
+			});
+		}
 	}
 	if (!warm) {
 		return;
@@ -1479,25 +1680,54 @@ void PipelineCache::OpenManifest() {
 	QueueStoredStageLibraries();
 #endif
 	StartManifestWorkers();
-	state.code_path   = folders.back() / (stem + ".code");
-	state.code_thread = std::jthread([this](const std::stop_token& stop) { CodeStoreThread(stop); });
-	state.watcher = std::jthread([this](const std::stop_token& stop) {
-		KYTY_PROFILER_THREAD("Thread_PipelineManifestShared");
-		Common::Thread::LowerCurrentPriority();
-		constexpr auto Period = std::chrono::seconds(15);
-		auto           next   = std::chrono::steady_clock::now() + Period;
-		while (!stop.stop_requested()) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			{
-				std::scoped_lock lock(m_manifest->mutex);
-				m_manifest->SampleAdmission(std::chrono::steady_clock::now());
+	state.code_path = folders.back() / (stem + ".code");
+	{
+		std::scoped_lock lock(state.mutex);
+		state.code_thread_active = true;
+		state.code_thread = std::jthread([this](const std::stop_token& stop) {
+			struct ActiveGuard {
+				ManifestState& state_ref;
+				~ActiveGuard() {
+					{
+						std::scoped_lock guard_lock(state_ref.mutex);
+						state_ref.code_thread_active = false;
+					}
+					state_ref.workers_done.notify_all();
+				}
+			};
+			const ActiveGuard active_guard {*m_manifest};
+			CodeStoreThread(stop);
+		});
+		state.watcher_active = true;
+		state.watcher = std::jthread([this](const std::stop_token& stop) {
+			struct ActiveGuard {
+				ManifestState& state_ref;
+				~ActiveGuard() {
+					{
+						std::scoped_lock guard_lock(state_ref.mutex);
+						state_ref.watcher_active = false;
+					}
+					state_ref.workers_done.notify_all();
+				}
+			};
+			const ActiveGuard active_guard {*m_manifest};
+			KYTY_PROFILER_THREAD("Thread_PipelineManifestShared");
+			Common::Thread::LowerCurrentPriority();
+			constexpr auto Period = std::chrono::seconds(15);
+			auto           next   = std::chrono::steady_clock::now() + Period;
+			while (!stop.stop_requested()) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+				{
+					std::scoped_lock lock(m_manifest->mutex);
+					m_manifest->SampleAdmission(std::chrono::steady_clock::now());
+				}
+				if (std::chrono::steady_clock::now() >= next) {
+					ReloadSharedManifest();
+					next = std::chrono::steady_clock::now() + Period;
+				}
 			}
-			if (std::chrono::steady_clock::now() >= next) {
-				ReloadSharedManifest();
-				next = std::chrono::steady_clock::now() + Period;
-			}
-		}
-	});
+		});
+	}
 	ShaderSetMapListener(OnShaderMapped, this);
 }
 
@@ -1510,24 +1740,33 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	const auto supported = [&](const ManifestModule& module) {
 		return module.stage != ShaderType::Mesh || m_graphics.mesh_shader_enabled;
 	};
-	auto next_module = static_cast<uint32_t>(state.warm_modules.size());
+	std::vector<uint64_t> identities(loaded.modules.size());
 	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
-		auto& module = loaded.modules[i];
+		const auto& module = loaded.modules[i];
+		identities[i]      = ManifestModuleIdentity(module, StaticKey(module));
 		if (!supported(module)) {
 			++unsupported;
 			ManifestLog("[kyty-startup] unresolved_module stage={} program={:016x} variant={:016x} reason=unsupported_stage",
-			            static_cast<unsigned>(module.stage), module.ProgramHash(),
-			            ManifestModuleIdentity(module, StaticKey(module)));
-			continue;
+			            static_cast<unsigned>(module.stage), module.ProgramHash(), identities[i]);
 		}
-		const auto [found, inserted] = state.warm_index.try_emplace(
-		    ManifestModuleIdentity(module, StaticKey(module)), next_module);
+	}
+	std::unique_lock records_lock(state.mutex);
+	const auto       locked = std::chrono::steady_clock::now();
+#if defined(ANYPS5_KYTY)
+	++state.adding_records;
+#endif
+	auto next_module = static_cast<uint32_t>(state.warm_modules.size());
+	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
+		if (!supported(loaded.modules[i])) continue;
+		const auto [found, inserted] = state.warm_index.try_emplace(identities[i], next_module);
 		if (inserted) {
 			new_modules.push_back(i);
 			next_module++;
 		}
 		indices[i] = found->second;
 	}
+	const auto lock_held = std::chrono::steady_clock::now() - locked;
+	records_lock.unlock();
 	for (uint32_t i = 0; i < loaded.pipelines.size(); i++) {
 		auto& pipeline = loaded.pipelines[i];
 		const bool unsupported_stage = std::ranges::any_of(pipeline.stages, [&](auto stage) {
@@ -1599,14 +1838,17 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	{
 		std::scoped_lock lock(state.mutex);
 		state.unsupported += unsupported;
-		if (new_modules.empty() && new_pipelines.empty()) return {0, 0};
+		if (new_modules.empty() && new_pipelines.empty()) {
+#if defined(ANYPS5_KYTY)
+			AddDeferredSamplerForms();
+			state.available.notify_all();
+#endif
+			return {0, 0};
+		}
+		const auto first_module = static_cast<uint32_t>(state.warm_modules.size());
 		for (const auto loaded_index: new_modules) {
-			const auto index = static_cast<uint32_t>(state.warm_modules.size());
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
 			const auto& module = state.warm_modules.back();
-			if (!module.generic_graphics && module.stage != ShaderType::Compute) {
-				NoteRecordedTables(state.recorded_tables, module.ProgramHash(), module.specialization);
-			}
 			state.missing_code.push_back(0);
 			state.module_rank.push_back(UseRank(module.ProgramHash()));
 			state.module_words.push_back(0);
@@ -1615,7 +1857,29 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			state.module_failure.emplace_back();
 			state.module_refused.push_back(0);
 			state.module_pipelines.emplace_back();
-			if (const auto* hit = cached[loaded_index]) {
+			state.module_generic.push_back(ManifestNoStage);
+			state.module_hold.push_back(ManifestState::Hold::None);
+			state.held_open.push_back(0);
+			state.held_wanted.push_back(0);
+			state.generic_pipelines.emplace_back();
+			state.generic_exacts.emplace_back();
+		}
+		std::vector<uint32_t> held;
+		for (uint32_t index = first_module; index < state.warm_modules.size(); ++index) {
+			const auto& module = state.warm_modules[index];
+			if (!ManifestServedByGenericForm(module)) continue;
+			const auto generic = ManifestGenericForm(module);
+			const auto found   = state.warm_index.find(ManifestModuleIdentity(generic, StaticKey(generic)));
+			if (found == state.warm_index.end() || found->second >= state.warm_modules.size()) continue;
+			state.module_generic[index] = found->second;
+			if (state.modules[index] != nullptr) continue;
+			state.module_hold[index] = ManifestState::Hold::Held;
+			held.push_back(index);
+			if (!state.GenericDecided(found->second)) state.generic_exacts[found->second].push_back(index);
+		}
+		for (uint32_t index = first_module; index < state.warm_modules.size(); ++index) {
+			const auto& module = state.warm_modules[index];
+			if (const auto* hit = state.modules[index]) {
 				const auto id = ManifestModuleIdentity(module, StaticKey(module));
 				const auto record = state.module_index.at(id);
 				state.module_records[hit->id] = {record, false};
@@ -1632,7 +1896,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 				code.waiting.push_back(index);
 				state.missing_code[index]++;
 			}
-			if (state.missing_code[index] == 0) {
+			if (state.missing_code[index] == 0 && state.Runnable(index)) {
 				state.QueueModule(index);
 			}
 		}
@@ -1642,22 +1906,92 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 				if (!job.compute && !job.library) restored.insert(job.key);
 			}
 		}
+		const auto first_pipeline = static_cast<uint32_t>(state.warm_pipelines.size());
 		for (const auto loaded_index: new_pipelines) {
 			const auto& pipeline = loaded.pipelines[loaded_index];
+			const auto  identity = ManifestPipelineIdentity(pipeline);
 			if (!restored.empty()) {
 				const auto job = state.GraphicsJob(pipeline);
-				if (job && restored.contains(job->key)) continue;
+				if (job && restored.contains(job->key)) {
+					state.warm_pipeline_slots.insert_or_assign(identity, ManifestState::RestoredPipeline);
+					continue;
+				}
 			}
-			const auto index = static_cast<uint32_t>(state.warm_pipelines.size());
+			state.warm_pipeline_slots.insert_or_assign(identity, static_cast<uint32_t>(state.warm_pipelines.size()));
 			state.warm_pipelines.push_back(pipeline);
-			auto& missing = state.missing_modules.emplace_back(0);
+			state.missing_modules.push_back(0);
+			state.pipeline_open.push_back(0);
+			state.pipeline_decisions.push_back(0);
+			state.pipeline_outcome.push_back(ManifestState::Outcome::Unknown);
+			state.upgrade_waiters.emplace_back();
+			state.upgrade_deferred.push_back(0);
+		}
+		for (auto index = first_pipeline; index < state.warm_pipelines.size(); ++index) {
+			const auto& pipeline = state.warm_pipelines[index];
+			std::array<uint32_t, 4> undecided {ManifestNoStage, ManifestNoStage, ManifestNoStage, ManifestNoStage};
+			bool                    exact_with_generic = false;
+			for (size_t slot = 0; slot < pipeline.stages.size(); ++slot) {
+				const auto stage = pipeline.stages[slot];
+				if (stage == ManifestPipeline::NoStage || state.module_generic[stage] == ManifestNoStage) continue;
+				exact_with_generic = true;
+				const auto generic = state.module_generic[stage];
+				if (!state.GenericDecided(generic) && std::ranges::find(undecided, generic) == undecided.end()) {
+					undecided[slot] = generic;
+				}
+			}
+			auto& missing = state.missing_modules[index];
+			for (const auto generic: undecided) {
+				if (generic == ManifestNoStage) continue;
+				state.generic_pipelines[generic].push_back(index);
+				++state.pipeline_open[index];
+				AddManifestStage(missing, ManifestStage::Pending);
+			}
+			state.pipeline_decisions[index] = state.pipeline_open[index];
+			const auto upgraded = state.UpgradedStages(pipeline);
+			if (exact_with_generic && state.pipeline_open[index] == 0) {
+				const auto upgrade = state.UpgradeOf(pipeline);
+				if (upgrade.superseded) {
+					missing = ManifestPipelineSkipped;
+					++state.superseded_pipelines;
+					if (state.startup) ++state.startup_done;
+					state.ResolvePipeline(index, false);
+					continue;
+				}
+				if (upgrade.pending != ManifestNoStage) {
+					++state.pipeline_open[index];
+					++state.pipeline_decisions[index];
+					AddManifestStage(missing, ManifestStage::Pending);
+					state.upgrade_waiters[upgrade.pending].push_back(index);
+					state.upgrade_deferred[index] = 1;
+				}
+			}
 			for (const auto stage: pipeline.stages) {
+				if (stage == ManifestPipeline::NoStage || state.module_hold[stage] != ManifestState::Hold::Superseded) continue;
+				state.ReviveExact(stage);
+				held.push_back(stage);
+			}
+			if (exact_with_generic && state.pipeline_open[index] == 0) {
+				for (const auto stage: pipeline.stages) {
+					if (stage != ManifestPipeline::NoStage && state.module_hold[stage] == ManifestState::Hold::Held) {
+						state.held_wanted[stage] = 1;
+					}
+				}
+			}
+			for (size_t slot = 0; slot < pipeline.stages.size(); ++slot) {
+				const auto stage = pipeline.stages[slot];
 				if (stage == ManifestPipeline::NoStage || state.modules[stage] != nullptr) continue;
 				if (state.module_failed[stage] != 0) {
 					AddManifestStage(missing, ManifestStage::Failed);
 				} else if (state.module_refused[stage] != 0) {
 					AddManifestStage(missing, ManifestStage::Refused);
 				} else {
+					if (state.pipeline_open[index] != 0 && state.module_hold[stage] == ManifestState::Hold::Held) {
+						if (state.upgrade_deferred[index] != 0 && upgraded[slot] == stage) {
+							state.held_wanted[stage] = 1;
+						} else {
+							++state.held_open[stage];
+						}
+					}
 					state.module_pipelines[stage].push_back(index);
 					AddManifestStage(missing, ManifestStage::Pending);
 				}
@@ -1666,18 +2000,23 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			state.pipelines_skipped += change.skipped;
 			if (state.startup) state.startup_done += change.skipped;
 			if (change.queue) state.QueuePipeline(index);
+			state.ResolveIfSettled(index);
 		}
+		for (const auto index: held) state.DecideExact(index);
 		if (state.startup) {
 			state.startup_total += static_cast<uint32_t>(new_modules.size() + new_pipelines.size());
 		}
 		state.logged_idle = false;
+#if defined(ANYPS5_KYTY)
+		AddDeferredSamplerForms();
+#endif
 	}
 	state.available.notify_all();
 	if (state.watcher.joinable()) {
 		ManifestLog("Pipeline manifest: {} new modules, {} new pipelines and {} tessellation "
-		            "layouts from {}",
+		            "layouts from {} (the manifest lock was held {:.3f} ms to place the new modules)",
 		            new_modules.size(), new_pipelines.size(), new_layouts,
-		            Common::PathToString(state.shared_path));
+		            Common::PathToString(state.shared_path), Seconds(lock_held) * 1000.0);
 	}
 	return {static_cast<uint32_t>(new_modules.size()), static_cast<uint32_t>(new_pipelines.size())};
 }
@@ -1713,6 +2052,39 @@ void PipelineCache::ReloadSharedManifest() {
 	if (AddManifestRecords(loaded) != std::pair<uint32_t, uint32_t> {0, 0}) {
 		ShaderSetMapListener(OnShaderMapped, this);
 	}
+}
+
+void PipelineCache::RequestStopManifest() {
+	if (m_manifest == nullptr) {
+		return;
+	}
+	auto& state = *m_manifest;
+	if (m_manifest_warm) {
+		ShaderSetMapListener(nullptr, nullptr);
+	}
+	{
+		std::scoped_lock lock(state.mutex);
+		if (state.watcher.joinable()) state.watcher.request_stop();
+		if (state.saver.joinable()) state.saver.request_stop();
+		if (state.code_thread.joinable()) state.code_thread.request_stop();
+		for (auto& thread: state.threads) {
+			thread.request_stop();
+		}
+	}
+	state.admission_changed.notify_all();
+	state.available.notify_all();
+	state.code_available.notify_all();
+}
+
+bool PipelineCache::WaitManifestUntil(std::chrono::steady_clock::time_point deadline) {
+	if (m_manifest == nullptr) {
+		return true;
+	}
+	auto& state = *m_manifest;
+	std::unique_lock lock(state.mutex);
+	return state.workers_done.wait_until(lock, deadline, [&] {
+		return state.workers_active == 0 && !state.code_thread_active && !state.watcher_active && !state.saver_active;
+	});
 }
 
 void PipelineCache::CloseManifest() {
@@ -1812,10 +2184,11 @@ bool PipelineCache::ProvideCode(uint64_t hash, std::span<const uint32_t> code, b
 			if (from_guest) {
 				mapped_first(index);
 			}
-			if (--state.missing_code[index] == 0) {
+			if (--state.missing_code[index] == 0 && state.Runnable(index)) {
 				state.QueueModule(index);
 			}
 		}
+		if (entry.readers == 0) entry.words = nullptr;
 		if (!from_guest) {
 			entry.early = entry.waiting;
 		}
@@ -2820,6 +3193,184 @@ void ForEachFrostbiteShaderEntry(const std::vector<std::vector<uint8_t>>& tocs, 
 	}
 }
 
+template <typename Search>
+uint32_t SearchZstdFrames(ZSTD_DCtx* context, std::vector<uint8_t>& frame, std::span<const uint8_t> chunk, Search&& search) {
+	constexpr std::string_view Magic("\x28\xb5\x2f\xfd", 4);
+	constexpr uint64_t         MaxFrame = 64u << 20u;
+	const std::string_view     text(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+	uint32_t                   shaders = 0;
+	for (size_t at = text.find(Magic); at != std::string_view::npos && context != nullptr; at = text.find(Magic, at + 1)) {
+		const auto stored = ZSTD_findFrameCompressedSize(chunk.data() + at, chunk.size() - at);
+		if (ZSTD_isError(stored) != 0) {
+			continue;
+		}
+		const auto size = ZSTD_getFrameContentSize(chunk.data() + at, stored);
+		if (size == ZSTD_CONTENTSIZE_UNKNOWN || size == ZSTD_CONTENTSIZE_ERROR || size > MaxFrame) {
+			continue;
+		}
+		frame.resize(size);
+		const auto done = ZSTD_decompressDCtx(context, frame.data(), frame.size(), chunk.data() + at, stored);
+		if (ZSTD_isError(done) == 0) {
+			shaders += search(std::span<const uint8_t>(frame).first(done));
+			at += stored - 1;
+		}
+	}
+	return shaders;
+}
+
+struct InventorySink {
+	struct Program {
+		uint64_t             hash;
+		uint32_t             words;
+		std::vector<uint8_t> packed;
+	};
+	struct Record {
+		uint64_t             hash;
+		std::vector<uint8_t> bytes;
+	};
+	std::unordered_set<uint64_t> program_hashes;
+	std::unordered_set<uint64_t> record_hashes;
+	std::vector<Program>         programs;
+	std::vector<Record>          records;
+	std::vector<uint8_t>         compressed;
+	bool                         failed = false;
+
+	uint32_t operator()(std::span<const uint8_t> chunk) {
+		const auto found = FindShaderPrograms(chunk, [&](std::span<const uint8_t> program) {
+			const auto hash = XXH3_64bits(program.data(), program.size());
+			if (!program_hashes.insert(hash).second) return;
+			compressed.resize(ZSTD_compressBound(program.size()));
+			const auto size = ZSTD_compress(compressed.data(), compressed.size(), program.data(), program.size(), 3);
+			if (ZSTD_isError(size) != 0 || size > UINT32_MAX) {
+				failed = true;
+				return;
+			}
+			programs.push_back({hash, static_cast<uint32_t>(program.size() / sizeof(uint32_t)),
+			                    std::vector<uint8_t>(compressed.begin(), compressed.begin() + static_cast<std::ptrdiff_t>(size))});
+		});
+		FindShaderCreationRecords(chunk, [&](std::span<const uint8_t> record) {
+			const auto hash = XXH3_64bits(record.data(), record.size());
+			if (record_hashes.insert(hash).second) records.push_back({hash, std::vector<uint8_t>(record.begin(), record.end())});
+		});
+		return found;
+	}
+};
+
+struct RawScanStats {
+	uint64_t bytes          = 0;
+	uint32_t files          = 0;
+	uint32_t raw_files      = 0;
+	uint32_t read_failures  = 0;
+};
+
+uint32_t InventoryThreads(uint32_t requested, size_t tasks) {
+	constexpr uint64_t PerThread = 640ull << 20u;
+	uint32_t           limit     = requested;
+	if (limit == 0) {
+		const auto cpus = std::max(1u, std::thread::hardware_concurrency());
+		limit           = cpus > 4 ? cpus - 4 : 1;
+		std::ifstream meminfo("/proc/meminfo");
+		for (std::string key, unit; meminfo >> key;) {
+			uint64_t kilobytes = 0;
+			meminfo >> kilobytes >> unit;
+			if (key == "MemAvailable:") {
+				limit = std::min<uint32_t>(limit, static_cast<uint32_t>(std::max<uint64_t>(1, kilobytes * 1024 / 2 / PerThread)));
+				break;
+			}
+		}
+	}
+	return static_cast<uint32_t>(std::max<size_t>(1, std::min<size_t>(limit, tasks)));
+}
+
+template <typename Merge>
+RawScanStats ScanRawFiles(std::span<const std::filesystem::path> paths, uint32_t requested_threads, Merge&& merge) {
+	constexpr uint32_t Piece      = 64u << 20u;
+	constexpr uint64_t RangeBytes = 32ull * Piece;
+	struct Task {
+		const std::filesystem::path* path;
+		uint64_t                     begin;
+		uint64_t                     end;
+	};
+	RawScanStats stats;
+	std::vector<Task> tasks;
+	for (const auto& path: paths) {
+		Common::File file;
+		if (!file.Open(path, Common::File::Mode::Read)) {
+			stats.read_failures++;
+			continue;
+		}
+		stats.files++;
+		stats.raw_files++;
+		const auto size = file.Size();
+		for (uint64_t begin = 0; begin < size; begin += RangeBytes) {
+			tasks.push_back({&path, begin, std::min(size, begin + RangeBytes)});
+		}
+	}
+	const auto threads = InventoryThreads(requested_threads, tasks.size());
+	std::fprintf(stderr, "kyty_precache: inventory: %zu files, %zu ranges, %u threads\n", paths.size(), tasks.size(), threads);
+	std::mutex                                  mutex;
+	std::vector<std::unique_ptr<InventorySink>> done(tasks.size());
+	size_t                                      next_merge = 0;
+	std::atomic_size_t                          next_task  = 0;
+	std::atomic_bool                            broken     = false;
+	const auto                                  work       = [&] {
+		std::vector<uint8_t> data;
+		std::vector<uint8_t> frame;
+		const std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> context(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+		for (auto index = next_task++; index < tasks.size() && !broken; index = next_task++) {
+			const auto&  task = tasks[index];
+			auto         sink = std::make_unique<InventorySink>();
+			RawScanStats local;
+			Common::File file;
+			bool         ok = file.Open(*task.path, Common::File::Mode::Read);
+			size_t       kept = 0;
+			if (ok && task.begin != 0) {
+				data.resize(Piece);
+				uint32_t read = 0;
+				ok            = file.Seek(task.begin - Piece);
+				if (ok) file.Read(data.data(), Piece, &read);
+				ok   = ok && read == Piece;
+				kept = Piece;
+			}
+			for (uint64_t at = task.begin; ok && at < task.end;) {
+				const auto size = static_cast<uint32_t>(std::min<uint64_t>(task.end - at, Piece));
+				data.resize(kept + size);
+				uint32_t read = 0;
+				if (at == task.begin && !file.Seek(at)) {
+					ok = false;
+					break;
+				}
+				file.Read(data.data() + kept, size, &read);
+				if (read != size) {
+					ok = false;
+					break;
+				}
+				at += size;
+				local.bytes += size;
+				(*sink)(data);
+				SearchZstdFrames(context.get(), frame, data, *sink);
+				kept = std::min<size_t>(data.size(), Piece);
+				std::memmove(data.data(), data.data() + data.size() - kept, kept);
+			}
+			if (!ok) local.read_failures++;
+			std::scoped_lock lock(mutex);
+			stats.bytes += local.bytes;
+			stats.read_failures += local.read_failures;
+			done[index] = std::move(sink);
+			for (; next_merge < done.size() && done[next_merge] != nullptr; next_merge++) {
+				if (!merge(*done[next_merge])) broken = true;
+				done[next_merge].reset();
+			}
+		}
+	};
+	{
+		std::vector<std::jthread> helpers;
+		for (auto i = threads; i > 1; i--) helpers.emplace_back(work);
+		work();
+	}
+	return stats;
+}
+
 struct ShaderScanStats {
 	uint64_t bytes = 0;
 	uint32_t files = 0;
@@ -2835,7 +3386,8 @@ template <typename Search, typename Stop, typename Known, typename Provided, typ
 ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::stop_token& stop,
                                 Search&& search, Stop&& nothing_missing, Known&& known, Provided&& provided,
                                 Recipe&& recipe, bool exhaustive,
-                                std::span<const std::filesystem::path> images = {}) {
+                                std::span<const std::filesystem::path> images = {},
+                                std::vector<std::filesystem::path>* deferred = nullptr) {
 	constexpr uint32_t SampleFiles = 32;
 	constexpr uint64_t SampleBytes = 256ull << 20u;
 	constexpr uint32_t Piece   = 64u << 20u;
@@ -2857,28 +3409,7 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 	const std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> frames(ZSTD_createDCtx(), &ZSTD_freeDCtx);
 	std::vector<uint8_t>                                       frame;
 	const auto search_frames = [&](std::span<const uint8_t> chunk) {
-		constexpr std::string_view Magic("\x28\xb5\x2f\xfd", 4);
-		constexpr uint64_t         MaxFrame = 64u << 20u;
-		const std::string_view     text(reinterpret_cast<const char*>(chunk.data()), chunk.size());
-		uint32_t                   shaders = 0;
-		for (size_t at = text.find(Magic); at != std::string_view::npos && frames != nullptr;
-		     at        = text.find(Magic, at + 1)) {
-			const auto stored = ZSTD_findFrameCompressedSize(chunk.data() + at, chunk.size() - at);
-			if (ZSTD_isError(stored) != 0) {
-				continue;
-			}
-			const auto size = ZSTD_getFrameContentSize(chunk.data() + at, stored);
-			if (size == ZSTD_CONTENTSIZE_UNKNOWN || size == ZSTD_CONTENTSIZE_ERROR || size > MaxFrame) {
-				continue;
-			}
-			frame.resize(size);
-			const auto done = ZSTD_decompressDCtx(frames.get(), frame.data(), frame.size(), chunk.data() + at, stored);
-			if (ZSTD_isError(done) == 0) {
-				shaders += search(std::span<const uint8_t>(frame).first(done));
-				at += stored - 1;
-			}
-		}
-		return shaders;
+		return SearchZstdFrames(frames.get(), frame, chunk, search);
 	};
 	const auto read_run = [&](Common::File& file, uint64_t from, uint64_t reach, uint64_t quiet,
 	                          uint64_t end, uint32_t piece, uint64_t quiet_after) {
@@ -2947,6 +3478,10 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 		return done == size;
 	};
 	const auto scan_file = [&](const std::filesystem::path& path, bool manifest) {
+		if (!manifest && deferred != nullptr) {
+			deferred->push_back(path);
+			return;
+		}
 		Common::File file;
 		if (!file.Open(path, Common::File::Mode::Read)) {
 			stats.read_failures++;
@@ -3199,6 +3734,9 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 		} else {
 			entries = Common::File::GetDirEntries(folder);
 		}
+		if (exhaustive) {
+			std::ranges::sort(entries, {}, &Common::File::DirEntry::name);
+		}
 		for (const auto& entry: entries) {
 			if (stop.stop_requested() || nothing_missing()) {
 				break;
@@ -3311,33 +3849,30 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 
 bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std::filesystem::path> images,
                           std::ostream& code_store,
-                          std::ostream& creation_records, std::ostream& shipped_recipes, std::ostream& report) {
+                          std::ostream& creation_records, std::ostream& shipped_recipes, std::ostream& report,
+                          uint32_t threads) {
+	const auto start = std::chrono::steady_clock::now();
 	code_store.write(reinterpret_cast<const char*>(&CodeStoreMagic), sizeof(CodeStoreMagic));
 	std::unordered_set<uint64_t> programs;
 	std::unordered_set<uint64_t> records;
-	std::vector<uint8_t> compressed;
-	const auto search = [&](std::span<const uint8_t> chunk) {
-		const auto found = FindShaderPrograms(chunk, [&](std::span<const uint8_t> program) {
-			const auto hash = XXH3_64bits(program.data(), program.size());
-			if (!programs.insert(hash).second) return;
-			compressed.resize(ZSTD_compressBound(program.size()));
-			const auto size = ZSTD_compress(compressed.data(), compressed.size(), program.data(), program.size(), 3);
-			if (ZSTD_isError(size) != 0 || size > UINT32_MAX) {
-				code_store.setstate(std::ios::failbit);
-				return;
-			}
-			const CodeRecord record {hash, static_cast<uint32_t>(program.size() / sizeof(uint32_t)),
-			                         static_cast<uint32_t>(size)};
+	const auto merge = [&](const InventorySink& sink) {
+		if (sink.failed) {
+			code_store.setstate(std::ios::failbit);
+		}
+		for (const auto& program: sink.programs) {
+			if (!programs.insert(program.hash).second) continue;
+			const CodeRecord record {program.hash, program.words, static_cast<uint32_t>(program.packed.size())};
 			code_store.write(reinterpret_cast<const char*>(&record), sizeof(record));
-			code_store.write(reinterpret_cast<const char*>(compressed.data()), size);
-		});
-		FindShaderCreationRecords(chunk, [&](std::span<const uint8_t> record) {
-			if (records.insert(XXH3_64bits(record.data(), record.size())).second) {
-				creation_records.write(reinterpret_cast<const char*>(record.data()), record.size());
-			}
-		});
-		return found;
+			code_store.write(reinterpret_cast<const char*>(program.packed.data()), static_cast<std::streamsize>(program.packed.size()));
+		}
+		for (const auto& record: sink.records) {
+			if (!records.insert(record.hash).second) continue;
+			creation_records.write(reinterpret_cast<const char*>(record.bytes.data()), static_cast<std::streamsize>(record.bytes.size()));
+		}
+		return static_cast<bool>(code_store) && static_cast<bool>(creation_records);
 	};
+	InventorySink main_sink;
+	const auto search = [&](std::span<const uint8_t> chunk) { return main_sink(chunk); };
 	PipelineManifest packaged;
 	uint32_t packaged_manifests = 0;
 	uint32_t invalid_manifests = 0;
@@ -3363,9 +3898,20 @@ bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std
 		packaged.tessellation_layouts.insert(packaged.tessellation_layouts.end(), loaded.tessellation_layouts.begin(),
 		                                     loaded.tessellation_layouts.end());
 	};
-	const auto found_count = [&] { return programs.size(); };
-	const auto should_stop = [&] { return !code_store || !creation_records; };
-	const auto stats = ScanShaderFiles(root, {}, search, should_stop, found_count, found_count, recipe, true, images);
+	const auto found_count = [&] { return main_sink.programs.size(); };
+	const auto should_stop = [&] { return !code_store || !creation_records || main_sink.failed; };
+	std::vector<std::filesystem::path> raw;
+	auto stats = ScanShaderFiles(root, {}, search, should_stop, found_count, found_count, recipe, true, images, &raw);
+	merge(main_sink);
+	std::sort(raw.begin() + static_cast<std::ptrdiff_t>(std::min(raw.size(), images.size())), raw.end());
+	const auto scanned = ScanRawFiles(raw, threads, merge);
+	stats.bytes += scanned.bytes;
+	stats.files += scanned.files;
+	stats.raw_files += scanned.raw_files;
+	stats.read_failures += scanned.read_failures;
+	std::fprintf(stderr, "kyty_precache: inventory: %.1f s, %.2f GB read\n",
+	             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+	             static_cast<double>(stats.bytes) / 1e9);
 	const auto serialized = SaveManifest(packaged);
 	shipped_recipes.write(reinterpret_cast<const char*>(serialized.data()), serialized.size());
 	report << fmt::format("{{\"shader_programs\":{},\"creation_records\":{},\"files_read\":{},\"bytes_read\":{},"
@@ -3662,7 +4208,8 @@ void PipelineCache::FinishStartupIfIdle() {
 		std::lock_guard lock(m_driver_cache_mutex);
 		PostDueDriverCache(true);
 	}
-	const auto unresolved_modules = std::ranges::count(state.modules, nullptr) - state.generic_refused;
+	const auto unresolved_modules = std::ranges::count(state.modules, nullptr) - state.generic_refused -
+	                                static_cast<std::ptrdiff_t>(state.superseded_modules);
 	const auto unresolved_graphics = std::ranges::count_if(state.missing_modules, ManifestPipelineUnresolved);
 	for (size_t i = 0; i < state.missing_modules.size(); ++i) {
 		if (!ManifestPipelineUnresolved(state.missing_modules[i])) continue;
@@ -3670,7 +4217,7 @@ void PipelineCache::FinishStartupIfIdle() {
 		            ManifestPipelineIdentity(state.warm_pipelines[i]));
 	}
 	for (size_t i = 0; i < state.modules.size(); ++i) {
-		if (state.modules[i] != nullptr) continue;
+		if (state.modules[i] != nullptr || state.module_hold[i] == ManifestState::Hold::Superseded) continue;
 		const auto& record = state.warm_modules[i];
 		if (state.module_refused[i] != 0) {
 			ManifestLog("[kyty-startup] generic_refused stage={} program={:016x} variant={:016x} reason={}",
@@ -3697,6 +4244,8 @@ void PipelineCache::FinishStartupIfIdle() {
 		ManifestLog("[kyty-startup] generic candidates refused modules={} pipelines_skipped={}",
 		            state.generic_refused, state.pipelines_skipped);
 	}
+	ManifestLog("[kyty-startup] exact stages served by their generic forms: modules={} pipelines={}",
+	            state.superseded_modules, state.superseded_pipelines);
 	ManifestLog("Pipeline manifest: startup modules {} built, {} cached, {} failed; graphics pipelines {} built, "
 	            "{} known, {} failed; compute pipelines {} built, {} cached, {} failed",
 	            state.built, state.found, state.failed, state.pipelines, state.pipelines_known, state.pipelines_failed,
@@ -3743,20 +4292,24 @@ bool PipelineCache::WaitForStartupManifest(std::chrono::milliseconds timeout, ui
 					*strict_failure = fmt::format("startup pipeline preparation {}", reason);
 					return false;
 				}
+#if defined(ANYPS5_KYTY)
+				m_graphics.BeginGuestPipelines();
+#endif
 				state.ReleaseGuest(reason);
 			}
 		}
 	}
-	if (!state.startup) {
-		if (strict_failure != nullptr && (state.startup_result != "ready" || state.startup_total == 0 ||
-		                                 state.startup_done != state.startup_total)) {
-			*strict_failure = fmt::format("startup pipeline preparation ended with result {} and {}/{} jobs ready",
-			                              state.startup_result, state.startup_done, state.startup_total);
-			return false;
-		}
-		state.ReleaseGuest(state.startup_result);
-	} else if (wait.count() == 0) {
-		state.ReleaseGuest("background");
+	if (!state.startup && strict_failure != nullptr &&
+	    (state.startup_result != "ready" || state.startup_total == 0 || state.startup_done != state.startup_total)) {
+		*strict_failure = fmt::format("startup pipeline preparation ended with result {} and {}/{} jobs ready",
+		                              state.startup_result, state.startup_done, state.startup_total);
+		return false;
+	}
+	if (!state.startup || wait.count() == 0) {
+#if defined(ANYPS5_KYTY)
+		m_graphics.BeginGuestPipelines();
+#endif
+		state.ReleaseGuest(state.startup ? "background" : state.startup_result);
 	}
 	done          = state.startup_done;
 	total         = state.startup_total;
@@ -3779,6 +4332,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 		std::optional<AsyncPipelineJob> restore;
 		std::optional<ManifestState::ComputeJob> compute;
 		std::optional<ManifestState::DeferredCompile> deferred;
+		std::optional<ManifestState::ScopedLookup>    lookup_guard;
 		bool                                     lower = false;
 #if defined(ANYPS5_KYTY)
 		SetPipelineWorkSource(PipelineWorkSource::Startup);
@@ -3802,8 +4356,11 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			};
 			if (!state.available.wait(lock, stop, [&] {
 				    if (state.admission_closed) return true;
-				    translate   = false;
-				    compile_job = state.NextWantedCompile();
+				    translate    = false;
+				    module_job   = state.module_jobs.end();
+				    pipeline_job = state.pipeline_jobs.end();
+				    restore_job  = m_restore_jobs.end();
+				    compile_job  = state.NextWantedCompile();
 				    if (compile_job) return true;
 				    if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
 					    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
@@ -3832,6 +4389,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				    compile_job = state.NextBackgroundCompile();
 				    return compile_job.has_value();
 			    }) || stop.stop_requested() || state.admission_closed) {
+				if (stop.stop_requested()) return;
 				compile_job = state.compile_queue.Front();
 				if (!compile_job) return;
 			}
@@ -3858,6 +4416,9 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				if (!pipeline) state.TakeModuleCode(index, code, back_code);
 			}
 			state.running++;
+			if (!deferred && state.defer_before_lookups && (compute || restore || pipeline)) {
+				lookup_guard.emplace(state, true);
+			}
 			lower = !background && state.admission.Playing();
 		}
 #if defined(ANYPS5_KYTY)
@@ -3891,6 +4452,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			                    back_code ? std::span<const uint32_t>(*back_code)
 			                              : std::span<const uint32_t> {}, stop);
 		}
+		lookup_guard.reset();
 		{
 			std::scoped_lock lock(state.mutex);
 			state.running--;
@@ -3930,6 +4492,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	std::vector<uint32_t> plain_spirv;
 	std::string           refusal;
 	bool                  generic_refusal = false;
+	const bool            sampler_form    = record.generic_graphics && record.runtime_samplers;
 
 	const auto build_compute = [&](const ShaderModule* module) {
 		if (module == nullptr || module->info.stage != ShaderType::Compute) return;
@@ -3957,16 +4520,21 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 		                              std::chrono::steady_clock::now() - start)
 		                              .count());
-		const bool recording = !state.record_path.empty();
-		const auto identity  = recording ? ManifestModuleIdentity(record, StaticKey(record)) : 0u;
+		std::optional<ManifestModule> recorded;
+		uint64_t identity = 0;
+		if (!state.record_path.empty() && module != nullptr) {
+			recorded = record;
+			if (record.stage == ShaderType::Compute) recorded->specialization = module->specialization;
+			identity = ManifestModuleIdentity(*recorded, StaticKey(*recorded));
+		}
 		{
 			std::scoped_lock lock(state.mutex);
 			state.modules[index] = module;
-			if (module == nullptr && generic_refusal) {
+			if (module == nullptr && (generic_refusal || sampler_form)) {
 				state.module_refused[index] = 1;
-				state.module_failure[index] = refusal;
+				state.module_failure[index] = refusal.empty() ? "unknown" : refusal;
 				state.generic_refused++;
-				state.refused_generics.insert_or_assign(record.ProgramHash(), refusal);
+				if (!sampler_form) state.refused_generics.insert_or_assign(record.ProgramHash(), refusal);
 			} else if (module == nullptr) {
 				state.module_failed[index] = 1;
 				state.module_failure[index] = refusal.empty() ? "unknown" : refusal;
@@ -3983,11 +4551,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 					}
 					state.module_time.Add(static_cast<double>(elapsed) / 1e9);
 				}
-				if (recording) {
+				if (recorded) {
 					const auto [found, inserted] = state.module_index.try_emplace(
 					    identity, static_cast<uint32_t>(state.recorded.modules.size()));
 					if (inserted) {
-						state.recorded.modules.push_back(record);
+						state.recorded.modules.push_back(std::move(*recorded));
 					}
 					state.module_records[module->id] = {found->second, false};
 					if (module->plain != nullptr) {
@@ -3996,16 +4564,26 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 					state.module_generation.fetch_add(1, std::memory_order_release);
 				}
 			}
-			const auto stage = module != nullptr ? ManifestStage::Built
-			                   : generic_refusal ? ManifestStage::Refused : ManifestStage::Failed;
+			const auto stage = module != nullptr                     ? ManifestStage::Built
+			                   : generic_refusal || sampler_form ? ManifestStage::Refused
+			                                                     : ManifestStage::Failed;
 			for (const auto pipeline: state.module_pipelines[index]) {
 				const auto change = SettleManifestStage(state.missing_modules[pipeline], stage);
 				state.pipelines_skipped += change.skipped;
 				if (state.startup) state.startup_done += change.skipped;
 				if (change.queue) state.QueuePipeline(pipeline);
 			}
+			if (stage != ManifestStage::Built) {
+				for (const auto pipeline: std::vector<uint32_t>(state.module_pipelines[index])) state.ResolveIfSettled(pipeline);
+			}
+			state.DecideGeneric(index);
 		}
 		state.available.notify_all();
+#if defined(ANYPS5_KYTY)
+		if (module != nullptr && record.generic_graphics && record.stage == ShaderType::Pixel && !record.runtime_samplers &&
+		    record.back_hash == 0 && module->plan != nullptr && ShaderRecompiler::IR::HasIndirectSamplers(*module->plan))
+			QueueGenericSamplerForm(record, code);
+#endif
 		build_compute(module);
 		if (native && record.stage == ShaderType::Compute &&
 		    (module == nullptr || module->info.info.ray_query)) {
@@ -4022,40 +4600,104 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		finish(compiled, false);
 		return;
 	}
+	const bool shareable      = record.stage == ShaderType::Compute && !record.generic_graphics;
+	const bool runtime_stride = RuntimeStride(record.stage, key.hash);
+	const auto normalize = [&](const ShaderRecompiler::IR::ResourcePlan& known, ShaderRecompiler::IR::ResourceSpecialization& shape,
+	                           ShaderRecompiler::IR::ResourceSpecialization& addressed) {
+		NormalizeManifestSpecialization(record, known, runtime_stride, shape, &addressed);
+	};
+	bool claimed_translation = false;
+	bool claimed_shape       = false;
+	const auto claim_shape = [&](const ShaderRecompiler::IR::ResourceSpecialization& shape) {
+		const auto same = std::ranges::find_if(state.translating_shapes, [&](const auto& pending) {
+			return pending.key == key && pending.push_data_cursor == record.push_data_cursor &&
+			       pending.function_code == record.function_code && pending.specialization == shape;
+		});
+		if (same != state.translating_shapes.end()) return false;
+		state.translating_shapes.push_back({.owner = index, .guest_traversal = guest_traversal, .key = key,
+		                                    .push_data_cursor = record.push_data_cursor,
+		                                    .function_code = record.function_code, .specialization = shape});
+		claimed_shape = true;
+		return true;
+	};
+	const auto release_claims = [&] {
+		if (!claimed_translation && !claimed_shape) return;
+		{
+			std::scoped_lock lock(state.mutex);
+			if (claimed_translation) {
+				state.translating_programs.erase(key);
+				state.translated_plans.erase(key);
+			}
+			if (claimed_shape) {
+				std::erase_if(state.translating_shapes, [&](const auto& shape) {
+					return shape.owner == index && shape.guest_traversal == guest_traversal;
+				});
+			}
+		}
+		claimed_translation = claimed_shape = false;
+		state.available.notify_all();
+	};
+	struct ClaimGuard {
+		const decltype(release_claims)& release;
+		~ClaimGuard() { release(); }
+	} claim_guard {release_claims};
+	while (shareable) {
+		std::optional<ShaderRecompiler::IR::ResourceSpecialization> shape;
+		LockPrograms();
+		if (const auto entry = m_program_cache.find(key);
+		    entry != m_program_cache.end() &&
+		    ShaderRecompiler::IR::ResourceSpecializationFits(entry->second.resource_plan.info, specialization)) {
+			ShaderRecompiler::IR::ResourceSpecialization addressed;
+			shape = specialization;
+			normalize(entry->second.resource_plan, *shape, addressed);
+			compiled = FindCompiledModule(key, addressed, record.push_data_cursor, false, record.function_code);
+			if (compiled == nullptr)
+				compiled = FindCompiledModule(key, *shape, record.push_data_cursor, false, record.function_code);
+		}
+		UnlockPrograms();
+		if (compiled != nullptr) {
+			finish(compiled, false);
+			return;
+		}
+		std::unique_lock lock(state.mutex);
+		if (!shape) {
+			if (const auto found = state.translated_plans.find(key);
+			    found != state.translated_plans.end() &&
+			    ShaderRecompiler::IR::ResourceSpecializationFits(found->second->info, specialization)) {
+				ShaderRecompiler::IR::ResourceSpecialization addressed;
+				shape = specialization;
+				normalize(*found->second, *shape, addressed);
+			}
+		}
+		if (shape ? claim_shape(*shape) : state.translating_programs.insert(key).second) {
+			claimed_translation = !shape;
+			break;
+		}
+		state.available.wait_for(lock, std::chrono::milliseconds(50));
+		if (stop.stop_requested()) return;
+	}
 	auto admitted = state.Admit(stop, code.size(), false);
 	if (!admitted) return;
-	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
+	std::shared_ptr<ShaderRecompiler::IR::ResourcePlan> plan;
 	std::optional<ShaderModule>                       module;
 	std::unique_ptr<ShaderRecompiler::ShaderSource>   call_source;
 	bool linked_cache_hit = false;
 	const auto what = fmt::format("module {:016x}", record.code_hash);
 	const bool ran = RunDroppable(state.dropped, record.from_assets, record.code_hash, 0, what, [&] {
-		auto source = ShaderRecompiler::PrepareShaderSource(code, options);
-		if (source.unsupported_call_pc != UINT32_MAX) {
-			refusal = fmt::format("unsupported_call_pc_{:x}", source.unsupported_call_pc);
-			return;
-		}
-		if (source.calls.empty() != record.function_code.empty()) {
-			refusal = source.calls.empty() ? "function_code_without_calls" : fmt::format("calls_{}", source.calls.size());
-			return;
-		}
-		if (!source.calls.empty() && !ShaderRecompiler::LinkShaderSource(source, record.function_code)) {
-			refusal = "function_code_does_not_fit";
-			return;
-		}
-		const bool runtime_stride = RuntimeStride(record.stage, key.hash);
+		auto source = PrepareManifestShader(record, code, options, refusal);
+		if (!source) return;
 #if defined(ANYPS5_KYTY)
-		const auto linked_cache = source.linked ? MakeLinkedComputeCacheKey(m_graphics, record, key, options, code, runtime_stride)
-		                                        : LinkedComputeCacheKey {};
+		const auto linked_cache = source->linked ? MakeLinkedComputeCacheKey(m_graphics, record, key, options, code, runtime_stride)
+		                                         : LinkedComputeCacheKey {};
 		if (auto stored = ReadLinkedComputeCache(linked_cache, record, key, options)) {
 			const std::array<const ShaderModule*, 1> stages {&stored->module};
 			if (SampledDescriptorBudgetFits(stages)) {
 				stored->module.module = CompileStageSPV(stored->spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 				if (stored->module.module != nullptr) {
 					specialization = stored->module.specialization;
-					plan = std::move(stored->plan);
+					plan = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(std::move(stored->plan));
 					module = std::move(stored->module);
-					call_source = std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source));
+					call_source = std::make_unique<ShaderRecompiler::ShaderSource>(std::move(*source));
 					linked_cache_hit = true;
 					ManifestLog("[kyty-linked-startup] hit shader={:016x} module={:016x}", key.hash, module->id);
 					return;
@@ -4063,51 +4705,31 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			}
 		}
 #endif
-		auto translated = ShaderRecompiler::TranslateProgram(source.linked ? source.linked->decoded : source.decoded,
+		auto translated = ShaderRecompiler::TranslateProgram(source->linked ? source->linked->decoded : source->decoded,
 		                                                     options);
-		plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
-		if (record.generic_graphics) {
-			std::vector<uint32_t> recorded_tables;
-			{
-				std::scoped_lock lock(state.mutex);
-				if (const auto found = state.recorded_tables.find(record.ProgramHash()); found != state.recorded_tables.end())
-					recorded_tables = found->second;
-			}
-			const char* shape_refusal = "shape";
-			if (!ShaderRecompiler::IR::GenericGraphicsShape(*plan, specialization, &shape_refusal, recorded_tables)) {
-				refusal         = shape_refusal;
-				generic_refusal = true;
-				return;
-			}
-		} else if (!ShaderRecompiler::IR::ResourceSpecializationFits(translated.program, record.specialization)) {
-			refusal = "specialization_does_not_fit";
+		plan = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+		if (!ResolveManifestSpecialization(record, translated.program, *plan, specialization, refusal)) {
+			generic_refusal = record.generic_graphics;
 			return;
 		}
-		if (runtime_stride) {
-			ShaderRecompiler::IR::ReadStridesAtRunTime(*plan, specialization);
+		const auto& recorded = record.specialization;
+		ShaderRecompiler::IR::ResourceSpecialization addressed;
+		FinishManifestSpecialization(record, *plan, runtime_stride, specialization, &addressed);
+		for (const auto* shape: {&addressed, &specialization}) {
+			if (*shape == recorded || (shape == &specialization && specialization == addressed)) continue;
 			LockPrograms();
-			compiled = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
+			compiled = FindCompiledModule(key, *shape, record.push_data_cursor, record.generic_graphics,
 			                              record.function_code);
 			UnlockPrograms();
 			if (compiled != nullptr) {
 				return;
 			}
 		}
-#if defined(ANYPS5_KYTY)
-		const auto recorded = specialization;
-		if (!record.generic_graphics && record.stage == ShaderType::Compute) {
-			ShaderRecompiler::IR::ShareNullBufferVariants(*plan, specialization, runtime_stride);
+		if (claimed_translation) {
+			std::scoped_lock lock(state.mutex);
+			state.translated_plans.emplace(key, plan);
+			if (!claimed_shape) claim_shape(specialization);
 		}
-		if (specialization != recorded) {
-			LockPrograms();
-			compiled = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
-			                              record.function_code);
-			UnlockPrograms();
-			if (compiled != nullptr) {
-				return;
-			}
-		}
-#endif
 		std::string build_refusal;
 		module          = BuildModule(key, options, std::move(translated), specialization, record.function_code,
 		                              record.push_data_cursor, spirv, plain_spirv, &build_refusal);
@@ -4119,10 +4741,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			            saved ? "saved" : "save_refused", key.hash, module->id);
 		}
 #endif
-		if (module && source.linked) call_source = std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source));
+		if (module && source->linked) call_source = std::make_unique<ShaderRecompiler::ShaderSource>(std::move(*source));
 	});
 	admitted.Reset();
 	if (!ran) refusal = "dropped_after_fatal_error";
+	if (compiled != nullptr || !module) release_claims();
 	if (compiled != nullptr) {
 		finish(compiled, false);
 		return;
@@ -4131,20 +4754,29 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		finish(nullptr, false);
 		return;
 	}
+	if (m_spill != nullptr) {
+		SpillShaderModules(m_graphics.device, *m_spill, SplitDescriptorSets(m_graphics), *module, spirv, plain_spirv);
+	}
 	bool added = false;
+	if (claimed_translation) {
+		std::scoped_lock lock(state.mutex);
+		state.translated_plans.erase(key);
+	}
 	{
 		LockPrograms();
 		const bool linked = call_source != nullptr;
 		auto       entry  = m_program_cache.find(key);
-		if (entry == m_program_cache.end()) {
-			entry = m_program_cache.try_emplace(key, Program {.call_source   = std::move(call_source),
-			                                                  .resource_plan = std::move(*plan)}).first;
+		const bool created = entry == m_program_cache.end();
+		if (created) {
+			entry = m_program_cache.try_emplace(key, Program {.call_source = std::move(call_source)}).first;
+			entry->second.UseLinkedPlan(std::move(*plan));
 		}
 		auto& program = entry->second;
 		compiled      = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
 		                                   record.function_code);
 		const bool same_kind = linked ? program.call_source != nullptr && !program.call_source->expand_calls
 		                              : program.call_source == nullptr;
+		if (!created && linked && same_kind) program.KeepLinkedPlan(record.function_code, std::move(*plan));
 		if (compiled != nullptr || program.skip_dispatch || !same_kind) {
 			DestroyModule(*module);
 			if (compiled == nullptr) refusal = same_kind ? "program_skipped" : "program_links_differently";
@@ -4157,6 +4789,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		}
 		UnlockPrograms();
 	}
+	release_claims();
 	finish(compiled, added && !linked_cache_hit);
 #if defined(ANYPS5_KYTY)
 	if (added && compiled != nullptr) QueueStageLibrary(*compiled, false);
@@ -4164,11 +4797,69 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 }
 
 #if defined(ANYPS5_KYTY)
+void PipelineCache::QueueGenericSamplerForm(const ManifestModule& form, std::span<const uint32_t> words) {
+	auto sister             = form;
+	sister.runtime_samplers = true;
+	sister.from_assets      = false;
+	auto&            state  = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	if (state.adding_records != 0) {
+		state.deferred_sampler_forms.emplace_back(std::move(sister), std::vector<uint32_t>(words.begin(), words.end()));
+		return;
+	}
+	AddGenericSamplerForm(std::move(sister), words);
+	state.available.notify_all();
+}
+
+void PipelineCache::AddDeferredSamplerForms() {
+	auto& state = *m_manifest;
+	if (--state.adding_records != 0) return;
+	for (auto& [sister, words]: std::exchange(state.deferred_sampler_forms, {})) AddGenericSamplerForm(std::move(sister), words);
+}
+
+void PipelineCache::AddGenericSamplerForm(ManifestModule sister, std::span<const uint32_t> words) {
+	auto&      state                 = *m_manifest;
+	const auto [found, inserted] = state.warm_index.try_emplace(ManifestModuleIdentity(sister, StaticKey(sister)),
+	                                                            static_cast<uint32_t>(state.warm_modules.size()));
+	if (!inserted) return;
+	const auto index = found->second;
+	state.warm_modules.push_back(std::move(sister));
+	const auto& module = state.warm_modules.back();
+	state.missing_code.push_back(0);
+	state.module_rank.push_back(UseRank(module.ProgramHash()));
+	state.module_words.push_back(0);
+	state.modules.push_back(nullptr);
+	state.module_failed.push_back(0);
+	state.module_failure.emplace_back();
+	state.module_refused.push_back(0);
+	state.module_pipelines.emplace_back();
+	state.module_generic.push_back(ManifestNoStage);
+	state.module_hold.push_back(ManifestState::Hold::None);
+	state.held_open.push_back(0);
+	state.held_wanted.push_back(0);
+	state.generic_pipelines.emplace_back();
+	state.generic_exacts.emplace_back();
+	auto& code = state.code[module.code_hash];
+	code.readers++;
+	if (code.words == nullptr) code.words = std::make_shared<const std::vector<uint32_t>>(words.begin(), words.end());
+	state.QueueModule(index);
+	if (state.startup) ++state.startup_total;
+}
+#endif
+
+#if defined(ANYPS5_KYTY)
+namespace {
+
+constexpr uint64_t NativeStageLibrary = 0x9e3779b97f4a7c15ull;
+
+}
+
 void PipelineCache::ChooseStageLibraryKeys() {
 	auto&                            state = *m_manifest;
 	std::vector<GraphicsPipelineKey> recorded;
 	for (const auto& pipeline: state.warm_pipelines) {
-		if (pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage) {
+		if (pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage &&
+		    !pipeline.pre_rasterization_library) {
 			recorded.push_back(pipeline.key);
 		}
 	}
@@ -4184,7 +4875,6 @@ void PipelineCache::ChooseStageLibraryKeys() {
 }
 
 void PipelineCache::QueueStageLibrary(const ShaderModule& module, bool native) {
-	constexpr uint64_t NativeStageLibrary = 0x9e3779b97f4a7c15ull;
 	if (m_libraries == nullptr || (!native && !module.info.bindings.generic_graphics)) return;
 	const auto stage = module.info.stage;
 	const bool pixel = stage == ShaderType::Pixel;
@@ -4225,21 +4915,39 @@ void PipelineCache::QueueStoredStageLibraries() {
 			if (variant.module) modules.emplace_back(&*variant.module, true);
 		}
 	}
+	const bool tables = !m_table_programs.empty();
 	UnlockPrograms();
+	{
+		auto&            state = *m_manifest;
+		std::scoped_lock lock(state.mutex);
+		for (const bool native: {false, true}) {
+			if ((native && !tables) || !m_stage_library_queued.insert(native ? NativeStageLibrary : 0u).second) continue;
+			for (const auto& key: m_stage_fragment_keys) {
+				m_restore_jobs.push_back({.native = native, .key = key, .library = true});
+				if (state.startup) state.startup_total++;
+			}
+		}
+	}
 	std::ranges::stable_sort(modules, std::ranges::less {},
 	                         [&](const auto& entry) { return UseRank(entry.first->info.shader_hash); });
 	for (const auto& [module, native]: modules) QueueStageLibrary(*module, native);
+	m_manifest->available.notify_all();
 }
 
 void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed) {
 	auto&       state    = *m_manifest;
-	const auto* stage    = job.stages[3] != nullptr ? job.stages[3] : job.stages[0];
+	const auto* stage    = job.stages[0] != nullptr ? job.stages[0] : job.stages[3];
+	const auto  hash     = stage != nullptr ? stage->info.shader_hash : 0u;
 	bool        deferred = false;
-	(void)RunDroppable(state.dropped, false, stage->info.shader_hash, 0,
-	                   fmt::format("library of stage {:016x}", stage->info.shader_hash), [&] {
+	(void)RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
+		const std::array<const ShaderModule*, 1> used {stage};
+		const bool startup = stage != nullptr ? StartupStages(used) : m_use_order == nullptr;
+		if (!resumed && !m_graphics.precache_rebuild_vulkan && !startup &&
+		    m_libraries->StageOnDisk(job.key, job.stages, job.native)) return;
 		if (!resumed && !m_graphics.precache_rebuild_vulkan &&
 		    m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
-		if (const auto ticket = state.Admit(stop, stage->spirv_words, true, ManifestState::Source::Manifest, {},
+		if (const auto ticket = state.Admit(stop, stage != nullptr ? stage->spirv_words : 0u, true,
+		                                    ManifestState::Source::Manifest, {},
 		                                    Deferrable(&deferred))) {
 			(void)m_libraries->PrepareStage(job.key, job.stages, job.native, true);
 		}
@@ -4254,35 +4962,54 @@ void PipelineCache::CreateManifestPipeline(uint32_t index, const std::stop_token
 	auto& state = *m_manifest;
 	std::optional<AsyncPipelineJob> job;
 	bool from_assets;
+	bool pre_rasterization_library = false;
 	{
 		std::scoped_lock lock(state.mutex);
 		const auto& record = state.warm_pipelines[index];
 		from_assets = record.from_assets;
+		pre_rasterization_library = record.pre_rasterization_library;
 		job = state.GraphicsJob(record);
 		if (!job) {
 			state.pipelines_failed++;
+			state.ResolvePipeline(index, false);
 			ManifestLog("[kyty-startup] unresolved_graphics variant={:016x} reason=incompatible_stages",
 			            ManifestPipelineIdentity(record));
 			return;
 		}
+		if (pre_rasterization_library) {
+			state.ResolvePipeline(index, false);
+			state.pre_rasterization_requests++;
+		}
 	}
-	CreateManifestGraphicsPipeline(job->key, job->stages, from_assets, false, stop);
+	if (pre_rasterization_library) {
+#if defined(ANYPS5_KYTY)
+		if (m_libraries != nullptr) {
+			job->library = true;
+			CreateManifestStageLibrary(*job, stop, false);
+		}
+#endif
+		return;
+	}
+	CreateManifestGraphicsPipeline(job->key, job->stages, from_assets, false, stop, false, index);
 }
 
 void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& key,
                                                   const std::array<const ShaderModule*, 4>& stages,
-                                                  bool from_assets, bool stored, const std::stop_token& stop, bool resumed) {
+                                                  bool from_assets, bool stored, const std::stop_token& stop, bool resumed,
+                                                  uint32_t manifest_index) {
 	auto& state = *m_manifest;
 	if (!resumed) {
 		if (!SampledDescriptorBudgetFits(stages)) {
 			std::scoped_lock lock(state.mutex);
 			state.pipelines_failed++;
+			state.ResolvePipeline(manifest_index, false);
 			return;
 		}
 		std::scoped_lock lock(m_async_mutex);
 		std::scoped_lock manifest_lock(state.mutex);
 		if (!m_claimed_graphics.insert(key).second) {
 			state.pipelines_known++;
+			state.ResolvePipeline(manifest_index, !m_async_failed_graphics.contains(key));
 			return;
 		}
 		m_async_pending_graphics.insert(key);
@@ -4293,6 +5020,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	const auto key_hash = static_cast<uint64_t>(GraphicsPipelineKeyHash {}(key));
 	const auto what     = fmt::format("pipeline {:016x}", key_hash);
 	bool cache_hit = false;
+	bool on_disk   = false;
 	bool admitted  = true;
 #if defined(ANYPS5_KYTY)
 	const bool libraries = m_libraries != nullptr && RecordedLibrariesWanted(stages);
@@ -4304,6 +5032,13 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	                              key_hash, what, [&] {
 #if defined(ANYPS5_KYTY)
 		if (!resumed) {
+			if (m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages)) {
+				Pipeline probe;
+				CreateGraphicsPipelineLayout(m_graphics, probe, key, stages);
+				on_disk = GraphicsPipelineWholeOnDisk(m_graphics, probe.pipeline_layout, key, stages);
+				DestroyPreparedPipeline(probe);
+				if (on_disk) return;
+			}
 			cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, GraphicsProbe::Whole);
 			if (cache_hit) return;
 		}
@@ -4319,8 +5054,8 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		if (admitted) CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
 	}) && admitted;
 	if (deferred) {
-		state.Defer({.run    = [this, key, stages, from_assets, stored](const std::stop_token& token) {
-			             CreateManifestGraphicsPipeline(key, stages, from_assets, stored, token, true);
+		state.Defer({.run    = [this, key, stages, from_assets, stored, manifest_index](const std::stop_token& token) {
+			             CreateManifestGraphicsPipeline(key, stages, from_assets, stored, token, true, manifest_index);
 		             },
 		             .wanted = [&state, key] { return state.graphics_promotion.Wanted(key); }});
 		return;
@@ -4330,13 +5065,14 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		state.graphics_promotion.End(key);
 	}
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
-	if (created) {
+	if (created || on_disk) {
 		if (!stored) StorePipeline(key);
 		pipeline.stored = true;
-		if (!cache_hit) NoteCreatedPipeline(start);
+		if (created && !cache_hit) NoteCreatedPipeline(start);
 	}
 #if defined(ANYPS5_KYTY)
-	const bool release = created && cache_hit && !StartupStages(stages);
+	const bool release =
+	    on_disk || (created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages))));
 #endif
 	{
 		std::scoped_lock lock(m_async_mutex);
@@ -4364,17 +5100,24 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	}
 #if defined(ANYPS5_KYTY)
 	if (release) {
-		DestroyPreparedPipeline(pipeline);
+		if (created) DestroyPreparedPipeline(pipeline);
 		MemoryTelemetry::released_pipelines.fetch_add(1, std::memory_order_relaxed);
 	}
 #endif
 	m_async_finished.notify_all();
-	if (!admitted) return;
+	if (!admitted) {
+		std::scoped_lock lock(state.mutex);
+		state.ResolvePipeline(manifest_index, false);
+		return;
+	}
 	{
 		const auto elapsed = std::chrono::steady_clock::now() - start;
 		std::scoped_lock lock(state.mutex);
-		if (!created) ManifestLog("[kyty-startup] unresolved_graphics key={:016x} reason=creation_failed", key_hash);
-		if (cache_hit) {
+		state.ResolvePipeline(manifest_index, created || on_disk);
+		if (!created && !on_disk) {
+			ManifestLog("[kyty-startup] unresolved_graphics key={:016x} reason=creation_failed", key_hash);
+		}
+		if (cache_hit || on_disk) {
 			state.pipelines_known++;
 		} else {
 			(created ? state.pipelines : state.pipelines_failed)++;
@@ -4437,13 +5180,25 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	                                   state.checkpoint_predictions.contains(module.info.shader_hash);
 	bool checkpoint_skipped = false;
 	bool cache_hit = false;
+	bool on_disk   = false;
 	bool admitted  = true;
 	bool       deferred = false;
+	[[maybe_unused]] const ShaderModule* const stages[] = {&module};
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
 		if (!resumed && !m_graphics.precache_rebuild_vulkan) {
+#if defined(ANYPS5_KYTY)
+			if ((m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages)) &&
+			    ComputePipelineOnDisk(m_graphics, module)) {
+				on_disk = true;
+				return;
+			}
+#endif
 			vk::Result lookup_result = vk::Result::eSuccess;
-			cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
-			                                checkpoint_prediction ? &lookup_result : nullptr);
+			{
+				const ManifestState::ScopedLookup inner_lookup(state);
+				cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
+				                                checkpoint_prediction ? &lookup_result : nullptr);
+			}
 			if (cache_hit) return;
 			if (checkpoint_prediction && lookup_result == vk::Result::ePipelineCompileRequired) {
 				std::scoped_lock lock(state.mutex);
@@ -4462,7 +5217,8 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		                                Deferrable(&deferred));
 		admitted = static_cast<bool>(ticket);
 		if (admitted) {
-			const auto mode = m_graphics.precache_rebuild_vulkan ? ComputePipelineCacheMode::Full : ComputePipelineCacheMode::KnownMiss;
+			const auto mode = m_graphics.precache_rebuild_vulkan || resumed ? ComputePipelineCacheMode::Full
+			                                                               : ComputePipelineCacheMode::KnownMiss;
 			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, mode);
 		}
 	}) && admitted;
@@ -4483,8 +5239,8 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		NoteCreatedPipeline(start);
 	}
 #if defined(ANYPS5_KYTY)
-	const ShaderModule* const stages[] = {&module};
-	const bool release = created && cache_hit && !StartupStages(stages);
+	const bool release =
+	    on_disk || (created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages))));
 #endif
 	{
 		std::scoped_lock lock(m_async_mutex);
@@ -4513,7 +5269,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	}
 #if defined(ANYPS5_KYTY)
 	if (release) {
-		DestroyPreparedPipeline(pipeline);
+		if (created) DestroyPreparedPipeline(pipeline);
 		MemoryTelemetry::released_pipelines.fetch_add(1, std::memory_order_relaxed);
 	}
 #endif
@@ -4525,8 +5281,8 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		return;
 	}
 	state.compute += created && !cache_hit ? 1u : 0u;
-	state.compute_cached += cache_hit ? 1u : 0u;
-	if (!created) {
+	state.compute_cached += cache_hit || on_disk ? 1u : 0u;
+	if (!created && !on_disk) {
 		++state.compute_failed;
 		ManifestLog("[kyty-startup] unresolved_compute shader={:016x} module={:016x} reason=creation_failed",
 		            module.info.shader_hash, module.id);
@@ -4554,7 +5310,7 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog(bool detailed) 
 	for (const auto index: state.module_jobs) {
 		backlog.compute_modules += state.warm_modules[index].stage == ShaderType::Compute ? 1u : 0u;
 	}
-	backlog.modules_done     = state.built + state.found + state.failed + state.generic_refused;
+	backlog.modules_done     = state.ModulesDone();
 	backlog.modules_total    = state.warm_modules.size();
 	if (detailed) {
 		for (size_t i = 0; i < state.warm_modules.size(); ++i) {
@@ -4568,7 +5324,7 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog(bool detailed) 
 	}
 	backlog.failures         = state.failed + state.pipelines_failed + state.compute_failed +
 	                           state.dropped.load(std::memory_order_relaxed);
-	backlog.pipelines_done   = state.pipelines + state.pipelines_known + state.pipelines_failed + state.pipelines_skipped;
+	backlog.pipelines_done   = state.PipelinesDone();
 	if (detailed) backlog.pipelines_done += state.compute + state.compute_cached + state.compute_failed;
 	backlog.threads          = static_cast<uint32_t>(state.threads.size());
 	backlog.module_seconds   = state.module_time.Get();
@@ -4597,9 +5353,9 @@ bool PipelineCache::WaitForManifestCompletion(std::chrono::milliseconds timeout)
 		                      state.module_jobs.empty() && state.pipeline_jobs.empty() &&
 		                      state.large_compute.empty() && m_restore_jobs.empty() && state.compile_queue.Empty() &&
 		                      state.running == 0 &&
-		                      state.built + state.found + state.failed + state.generic_refused ==
+		                      state.ModulesDone() ==
 		                          state.warm_modules.size() &&
-		                      state.pipelines + state.pipelines_known + state.pipelines_failed + state.pipelines_skipped ==
+		                      state.PipelinesDone() ==
 		                          state.warm_pipelines.size() + state.restored_graphics &&
 		                      std::ranges::all_of(state.missing_code, [](uint8_t missing) { return missing == 0; });
 		if (complete) {
@@ -4634,8 +5390,8 @@ void PipelineCache::ManifestProgress(bool force) {
 	if (!idle && !force) {
 		ManifestLog("Pipeline manifest: {}/{} modules, {}/{} pipelines ({} modules wait for "
 		            "their shaders) at {:.1f} s",
-		            state.built + state.found + state.failed + state.generic_refused, modules,
-		            state.pipelines + state.pipelines_known + state.pipelines_failed + state.pipelines_skipped, pipelines,
+		            state.ModulesDone(), modules,
+		            state.PipelinesDone(), pipelines,
 		            waiting, Seconds(now - state.start));
 		return;
 	}
@@ -4643,12 +5399,13 @@ void PipelineCache::ManifestProgress(bool force) {
 	ManifestLog("Pipeline manifest: {} at {:.1f} s: {} modules compiled ({:.0f} ms), {} compiled "
 	            "already, {} failed, {} waiting for their shaders; {} pipelines and {} compute "
 	            "pipelines created ({:.0f} ms), {} created already, {} failed; {} compute failed; {} records dropped "
-	            "after a fatal error",
+	            "after a fatal error (creation time includes admission)",
 	            idle ? "idle" : "stopped", Seconds(now - state.start), state.built,
 	            Milliseconds(state.build_ns), state.found, state.failed, waiting, state.pipelines,
 	            state.compute, Milliseconds(state.pipeline_ns), state.pipelines_known,
 	            state.pipelines_failed, state.compute_failed, state.dropped.load(std::memory_order_relaxed));
 #if defined(ANYPS5_KYTY)
+	LogDriverCompileSummary("manifest");
 	ManifestLog("Pipeline manifest: {} pipelines found in the cache and released until their first use; the pipelines "
 	            "of the {} shaders of the last session's first minute stay created",
 	            MemoryTelemetry::released_pipelines.load(std::memory_order_relaxed), m_use_order != nullptr ? m_use_order->startup : 0u);
@@ -4660,14 +5417,7 @@ void PipelineCache::RecordModule(const ProgramKey&                       key,
                                  const ShaderRecompiler::CompileOptions& options,
                                  std::span<const uint32_t> code, uint32_t push_data_cursor,
                                  const ShaderModule& module) {
-	if (m_manifest == nullptr) {
-		return;
-	}
-	if (!options.generic_graphics && key.stage != ShaderType::Compute) {
-		std::scoped_lock lock(m_manifest->mutex);
-		NoteRecordedTables(m_manifest->recorded_tables, key.hash, module.specialization);
-	}
-	if (m_manifest->record_path.empty()) {
+	if (m_manifest == nullptr || m_manifest->record_path.empty()) {
 		return;
 	}
 	constexpr size_t MaxRecordedSpecializationImages = 8192u;
@@ -4822,6 +5572,18 @@ void PipelineCache::RecordLayout(uint64_t key, const ShaderTessellationInputInfo
 		state.recorded.tessellation_layouts.emplace_back(key, layout);
 		state.dirty = true;
 	}
+}
+
+void PipelineCache::RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module) {
+	if (m_manifest == nullptr) {
+		return;
+	}
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	state.record_path = path;
+	state.recorded.modules.push_back(std::move(module));
+	++state.added_modules;
+	state.dirty = true;
 }
 
 void PipelineCache::SaveManifestRecording() {

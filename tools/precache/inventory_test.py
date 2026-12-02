@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -13,16 +14,21 @@ def footer():
     return trailer
 
 
-def create_compute_shader():
-    registers = [(0x207, 8), (0x208, 4), (0x209, 1), (0x212, 0), (0x213, 0), (0x20C, 0), (0x20D, 0)]
+def create_compute_shader(code=(0xBF810000, 0, 0, 0), user_sgprs=0, stage=0):
+    registers = [(0x207, 8), (0x208, 4), (0x209, 1), (0x212, 0), (0x213, user_sgprs << 1), (0x20C, 0), (0x20D, 0)]
+    if stage:
+        registers = []
     header = bytearray(96 + len(registers) * 8 + 20)
     struct.pack_into('<2I', header, 0, 0x34333231, 24)
     struct.pack_into('<2q', header, 32, 96 - 32, 96 + len(registers) * 8 - 40)
-    struct.pack_into('<2I', header, 64, len(header), 16 + len(footer()))
+    struct.pack_into('<2I', header, 64, len(header), 4 * len(code) + len(footer()))
+    header[90] = stage
     header[92] = len(registers)
     for index, register in enumerate(registers):
         struct.pack_into('<2I', header, 96 + index * 8, *register)
-    return bytes(header + struct.pack('<4I', 0xBF810000, 0, 0, 0) + footer())
+    trailer = footer()
+    struct.pack_into('<I', trailer, 20, 4 * len(code))
+    return bytes(header + struct.pack(f'<{len(code)}I', *code) + trailer)
 
 
 def create_archive(shader):
@@ -101,6 +107,213 @@ def run(binary, source):
         failed = subprocess.run([binary, '--inventory', assets, output], capture_output=True)
         assert failed.returncode != 0
         assert (output / 'creation-records.bin').read_bytes() == shader
+        program_recipes(binary, wrapper, work, assets, shader)
+        parallel_ranges(binary, wrapper, work, shader)
+        call_recipes(binary, wrapper, work)
+
+
+CODE_END = 0xBF9F0000
+CALLER = (0xBE8E0308, 0xBE8F0309, 0xBE8E210E, 0xBE8E030A, 0xBE8F030B, 0xBE8E210E, 0xBF810000, CODE_END)
+LEAVES = ((0x4A020285, 0xBEFD210E, CODE_END, CODE_END), (0x4A020301, 0x4A020287, 0xBE80200E, CODE_END),
+          (0x4A020289, 0xBE802006, CODE_END, CODE_END))
+
+
+def prepare_calls(binary, wrapper, assets, output):
+    subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', assets, output, '--program-recipes'],
+                   check=True)
+    marker, *rows = (output / 'compute-recipes.txt').read_text().splitlines()
+    assert marker == 'kyty compute recipes 2' and len(rows) == 1, rows
+    prepared = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code',
+                               output / 'compute-recipes.txt'], capture_output=True, text=True)
+    lines = prepared.stdout.splitlines()
+    assert lines, prepared.stderr
+    return rows[0].split()[0], prepared, lines, Path(lines[0])
+
+
+def call_recipes(binary, wrapper, work):
+    alone = work / 'caller-alone'
+    alone.mkdir()
+    caller = create_compute_shader(CALLER, user_sgprs=12)
+    (alone / 'caller.bin').write_bytes(caller)
+    digest, prepared, lines, root = prepare_calls(binary, wrapper, alone, work / 'caller-alone-inventory')
+    try:
+        assert prepared.returncode == 1 and lines[-1] == '0 modules, recipe status {65: 1}', prepared.stdout + prepared.stderr
+        assert 'Compute recipe refused: calls:user-data-target' in (root / f'{digest}-0' / 'translate.log').read_text()
+        assert not (root / 'functions.bin').exists()
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    linked = work / 'caller-leaves'
+    linked.mkdir()
+    (linked / 'caller.bin').write_bytes(caller + b''.join(create_compute_shader(leaf, stage=8) for leaf in LEAVES))
+    digest, prepared, lines, root = prepare_calls(binary, wrapper, linked, work / 'caller-leaves-inventory')
+    try:
+        assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+        assert (root / 'results.tsv').read_text().splitlines() == [f'{digest}\t0\t0']
+        assert len((root / 'functions.bin').read_bytes()) == sum(4 + 4 * len(leaf) for leaf in LEAVES)
+        marker, *modules = (root / '_PipelineCache' / 'shaders.compute.kpm').read_text().splitlines()
+        assert all(f' cs code={digest} ' in module and ' fn=' in module for module in modules), modules
+        codes = {module.split(' fn=')[1].split()[0] for module in modules}
+        words = [''.join(f'{word:08x}' for word in leaf[:end]) for leaf, end in zip(LEAVES, (2, 3))]
+        assert codes == {first + second for first in words for second in words}, codes
+        assert lines[-1] == f'{len(modules)} modules, recipe status {{0: 1}}', lines
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def parallel_ranges(binary, wrapper, work, shader):
+    piece = 64 << 20
+    split = 2 << 30
+    assets = work / 'ranges'
+    assets.mkdir()
+
+    def variant(number):
+        body = bytearray(shader)
+        body[-60:-56] = struct.pack('<I', number)
+        return bytes(body)
+
+    placed = {split - 40: variant(1), piece - 40: variant(2), 1 << 30: variant(3), split + piece + (5 << 20): variant(4)}
+    with (assets / 'wide.bin').open('wb') as stream:
+        for offset, body in sorted(placed.items()):
+            stream.seek(offset)
+            stream.write(body)
+        stream.truncate(split + 3 * piece)
+    (assets / 'small.bin').write_bytes(variant(5) + variant(6))
+    outputs = []
+    for jobs in (1, 4):
+        output = work / f'ranges-{jobs}'
+        subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', assets, output, '--jobs', str(jobs)], check=True)
+        outputs.append(output)
+    counts = json.loads((outputs[0] / 'report.json').read_text())
+    assert counts['shader_programs'] == 6 and counts['creation_records'] == 6, counts
+    assert counts['files_read'] == 2 and counts['raw_files'] == 2, counts
+    assert counts['bytes_read'] == split + 3 * piece + len(variant(1)) * 2, counts
+    for name in ('shaders.code', 'creation-records.bin', 'shipped.kpm', 'report.json'):
+        assert (outputs[0] / name).read_bytes() == (outputs[1] / name).read_bytes(), name
+    parallel_prepare(binary, wrapper, outputs[0])
+
+
+def prepare_tree(root):
+    return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob('*')) if path.is_file()}
+
+
+def parallel_prepare(binary, wrapper, inventory):
+    trees = []
+    for jobs in (1, 4):
+        prepared = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', inventory / 'shaders.code',
+                                   inventory / 'compute-recipes.txt', '--jobs', str(jobs)], capture_output=True, text=True)
+        lines = prepared.stdout.splitlines()
+        assert lines, prepared.stderr
+        root = Path(lines[0])
+        try:
+            assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+            assert lines[-1] == '6 modules, recipe status {0: 6}', lines
+            trees.append((prepare_tree(root), lines[1:]))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+    sequential, parallel = trees
+    assert len(sequential[0]['results.tsv'].splitlines()) == 6
+    assert sequential[0].keys() == parallel[0].keys()
+    for name, content in sequential[0].items():
+        if not name.endswith('translate.log'):
+            assert content == parallel[0][name], name
+    assert sequential[1] == parallel[1]
+    assert sum(name.endswith('compute.kpm') for name in sequential[0]) == 7
+
+
+def reuse_inventory(binary, wrapper, work, source):
+    missing_assets = work / 'no-such-assets'
+    base = [sys.executable, wrapper, '--binary', binary, 'inventory', missing_assets]
+    refused = subprocess.run([*base, work / 'reuse-none', '--reuse-inventory', source], capture_output=True, text=True)
+    assert refused.returncode == 64 and 'needs --graphics-bundle' in refused.stderr, refused.stderr
+    empty = work / 'empty-inventory'
+    empty.mkdir()
+    refused = subprocess.run([*base, work / 'reuse-empty', '--reuse-inventory', empty, '--graphics-bundle', work / 'no-bundle'],
+                             capture_output=True, text=True)
+    assert refused.returncode == 66 and 'not a finished inventory' in refused.stderr, refused.stderr
+    assert not (work / 'reuse-empty').exists()
+    reused = work / 'reuse-output'
+    failed = subprocess.run([*base, reused, '--reuse-inventory', source, '--program-recipes',
+                             '--graphics-bundle', work / 'no-bundle'], capture_output=True, text=True)
+    assert failed.returncode != 0
+    for name in ('shaders.code', 'creation-records.bin', 'compute-recipes.txt', 'shipped.kpm', 'report.json'):
+        assert (reused / name).read_bytes() == (source / name).read_bytes(), name
+
+
+def program_recipes(binary, wrapper, work, assets, shader):
+    incomplete = subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', assets, work / 'incomplete',
+                                 '--program-recipes'], capture_output=True, text=True)
+    assert incomplete.returncode != 0 and 'store programs lack creation headers' in incomplete.stderr, incomplete.stderr
+    assert not (work / 'incomplete' / 'compute-recipes.txt').exists()
+    complete = work / 'complete'
+    complete.mkdir()
+    (complete / 'pack.ushaderbytecode').write_bytes(create_archive(shader))
+    output = work / 'per-program'
+    subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', complete, output, '--program-recipes'],
+                   check=True)
+    recipes = output / 'compute-recipes.txt'
+    marker, *rows = recipes.read_text().splitlines()
+    assert marker == 'kyty compute recipes 2' and len(rows) == 1, rows
+    digest, *fields = rows[0].split()
+    assert fields == ['8', '4', '1', '0', '0', '0', '0'], rows
+    reuse_inventory(binary, wrapper, work, output)
+    prepared = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code', recipes],
+                              capture_output=True, text=True)
+    lines = prepared.stdout.splitlines()
+    assert lines, prepared.stderr
+    root = Path(lines[0])
+    try:
+        assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+        assert root.parent == binary.parent and root.name.startswith('compute-'), root
+        assert (root / 'results.tsv').read_text().splitlines() == [f'{digest}\t0\t0']
+        cache = root / '_PipelineCache'
+        marker, *modules = (cache / 'shaders.compute.kpm').read_text().splitlines()
+        assert marker == '# kyty pipeline manifest v1'
+        assert len(modules) == 1 and f' cs code={digest} ' in modules[0], modules
+        assert ' ithreads' not in modules[0] and ' dims' not in modules[0], modules
+        assert (cache / 'shaders.code').read_bytes() == (output / 'shaders.code').read_bytes()
+        assert lines[-1] == '1 modules, recipe status {0: 1}', lines
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    signatures = work / 'signatures.kpm'
+    signatures.write_text('# kyty pipeline manifest v1\n'
+                          f'M a cs code={digest} t=8,4,1 fm=0 tid=1 dims\n'
+                          f'M b cs code={digest} cur=4294967295 t=8,4,1 fm=0 tid=1 dims ithreads\n'
+                          f'M c cs code={digest} t=8,4,1 fm=0 tid=1 dims async\n'
+                          f'M d cs code={digest} t=16,4,1 fm=0 tid=1\n'
+                          'M e cs code=0123456789abcdef t=8,4,1 tid=1\n')
+    recorded = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code', recipes,
+                               '--signatures', signatures], capture_output=True, text=True)
+    lines = recorded.stdout.splitlines()
+    assert lines, recorded.stderr
+    root = Path(lines[0])
+    try:
+        assert recorded.returncode == 0, recorded.stdout + recorded.stderr
+        marker, *modules = (root / '_PipelineCache' / 'shaders.compute.kpm').read_text().splitlines()
+        assert len(modules) == 1 and f' cs code={digest} ' in modules[0], modules
+        assert ' dims' not in modules[0] and ' ithreads' not in modules[0] and ' cur=' not in modules[0], modules
+        assert ' t=16,4,1' not in modules[0], modules
+        assert lines[-1] == '1 modules, recipe status {0: 1}, 1 signature programs without header recipe', lines
+        assert 'have no header recipe and are not prepared' in recorded.stderr, recorded.stderr
+        assert (root / 'unprepared.txt').read_text() == '0123456789abcdef\n'
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    unreadable = work / 'unreadable.kpm'
+    unreadable.write_text('# kyty pipeline manifest v1\n'
+                          f'M a cs code={digest} ud=zz t=8,4,1 fm=0 tid=1 dims\n')
+    synthesized = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code', recipes,
+                                  '--signatures', unreadable], capture_output=True, text=True)
+    lines = synthesized.stdout.splitlines()
+    assert lines, synthesized.stderr
+    root = Path(lines[0])
+    try:
+        assert synthesized.returncode == 0, synthesized.stdout + synthesized.stderr
+        log = (root / f'{digest}-0' / 'translate.log').read_text()
+        assert 'Ignored 1 incompatible signature records' in log and 'No readable signature record' in log, log
+        marker, *modules = (root / '_PipelineCache' / 'shaders.compute.kpm').read_text().splitlines()
+        assert len(modules) == 1 and ' dims' not in modules[0] and ' ithreads' not in modules[0], modules
+        assert lines[-1] == '1 modules, recipe status {0: 1}', lines
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == '__main__':

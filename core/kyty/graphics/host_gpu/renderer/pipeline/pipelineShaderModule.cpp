@@ -109,59 +109,6 @@ std::vector<vk::Format> VertexInputFormats(const ShaderVertexInputInfo&         
 
 }
 
-void SetShaderCompileOptions(ShaderRecompiler::CompileOptions& options, uint64_t hash,
-                             std::span<const uint32_t> user_data, std::span<const uint32_t> back_code,
-                             bool native, const ShaderKeySwitches& switches) {
-	options.generic_graphics            = switches.generic_graphics;
-	options.runtime_buffer_descriptors  = switches.runtime_buffers;
-	options.runtime_sampler_descriptors = switches.runtime_samplers;
-	options.shader_hash                 = hash;
-	options.user_data                   = user_data;
-	options.back_code                   = back_code;
-	options.dump_ir                     = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
-	options.emit_debug_info             = Config::GraphicsDebugDumpEnabled();
-	options.native_ray_tracing          = native;
-	options.rt_oracle                   = native ? Config::RayTracingOracle() : 0u;
-	options.rt_emulation                = Config::RayTracingEmulation();
-	options.wave_lane_pairs             = switches.lane_pairs;
-}
-
-void AppendShaderKeySwitches(std::vector<uint32_t>& static_state, const ShaderKeySwitches& switches) {
-	if (switches.lane_pairs) static_state.push_back(LanePairsKey);
-	if (switches.generic_graphics) static_state.push_back(GenericGraphicsKey);
-	if (switches.runtime_buffers) static_state.push_back(RuntimeBuffersKey);
-	if (switches.runtime_samplers) static_state.push_back(RuntimeSamplersKey);
-}
-
-ShaderProgramKey WithoutRuntimeSamplers(ShaderProgramKey key) {
-	if (!key.static_state.empty() && key.static_state.back() == RuntimeSamplersKey) key.static_state.pop_back();
-	return key;
-}
-
-ShaderKeySwitches RuntimeDescriptorSwitches(std::span<const uint32_t> static_state) {
-	ShaderKeySwitches switches;
-	switches.runtime_samplers = !static_state.empty() && static_state.back() == RuntimeSamplersKey;
-	const size_t buffers_marker = switches.runtime_samplers ? 2u : 1u;
-	switches.runtime_buffers =
-	    static_state.size() >= buffers_marker && static_state[static_state.size() - buffers_marker] == RuntimeBuffersKey;
-	return switches;
-}
-
-ShaderProgramKey ManifestShaderProgramKey(const ManifestModule& record, bool guest_traversal,
-                                          const ShaderComputeInputInfo* compute_input) {
-	ShaderProgramKey key {.stage = record.stage, .hash = record.ProgramHash(),
-	                      .user_data_count = record.user_data_count, .guest_traversal = guest_traversal};
-	if (compute_input != nullptr) {
-		BuildStageStaticKey(*compute_input, key.static_state);
-	} else {
-		std::visit([&](const auto& input) { BuildStageStaticKey(input, key.static_state); }, record.input);
-	}
-	AppendShaderKeySwitches(key.static_state, {.generic_graphics = record.generic_graphics,
-	                                           .runtime_buffers  = record.runtime_buffers,
-	                                           .runtime_samplers = record.runtime_samplers});
-	return key;
-}
-
 void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native) {
 	if (native && stage == ShaderType::Pixel && RayTracing::NativeTraversals() && Config::RayTracingOracle() != 0) {
 		key.push_back(0x52544f00u | Config::RayTracingOracle());
@@ -201,7 +148,9 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .subgroup_quad       = bool(operations & vk::SubgroupFeatureFlagBits::eQuad),
 	        .subgroup_stages     = SubgroupStages(graphics.subgroup_supported_stages),
 	        .shader_resource_min_lod = graphics.shader_resource_min_lod_enabled,
-	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr};
+	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr,
+	        .maximal_reconvergence = graphics.maximal_reconvergence_enabled,
+	        .subgroup_extended_types = graphics.subgroup_extended_types_enabled};
 }
 
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp) {
@@ -360,8 +309,11 @@ std::optional<ShaderModule> PipelineCache::BuildModule(const ProgramKey&        
 	if (key.stage == ShaderType::Vertex || key.stage == ShaderType::Local) {
 		module.vertex_formats = VertexInputFormats(*options.input_info.vertex, module.info);
 	} else if (key.stage == ShaderType::Pixel &&
-	           options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
-		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
+	           (ShaderPixelParameterKeyMode(*options.input_info.pixel) == ShaderPixelParameterMode::Rectangle ||
+	            !ShaderPixelParameterAliasing(*options.input_info.pixel))) {
+		auto rectangle           = *options.input_info.pixel;
+		rectangle.parameter_mode = ShaderPixelParameterMode::Rectangle;
+		module.rect_parameters   = RectListParameters(rectangle, module.info);
 	} else if (key.stage == ShaderType::Mesh) {
 		module.mesh_task = options.input_info.vertex->indirect_draw;
 		if (profile.mesh_lds_padding) {

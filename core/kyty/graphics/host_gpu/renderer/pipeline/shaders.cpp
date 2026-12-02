@@ -38,6 +38,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <system_error>
@@ -64,6 +65,7 @@ struct DriverCreation {
 	const char* names[4] {};
 	uint64_t    hashes[4] {};
 	uint64_t    words = 0;
+	uint64_t    module = 0;
 };
 
 thread_local DriverCreation t_driver_creation;
@@ -120,14 +122,17 @@ bool PipelineCompileAuditEnabled() {
 }
 
 vk::Result CreateAuditedPipeline(const GraphicContext& graphics, const char* kind, uint64_t variant,
-                                 vk::PipelineCreateFlags flags, vk::Pipeline& out, auto&& create) {
-	if (!PipelineCompileAuditEnabled()) {
+                                 vk::PipelineCreateFlags flags, vk::Pipeline& out, auto&& create,
+                                 bool verify = false) {
+	const bool audit = PipelineCompileAuditEnabled();
+	if (!audit && !verify) {
 		return create(flags);
 	}
 
 	constexpr auto no_compile = vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 	const bool     lookup     = static_cast<bool>(flags & no_compile);
 	const auto     log        = [&](const char* event, vk::Result result) {
+		if (!audit) return;
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-driver-pipeline] kind={} variant={:016x} mode={} event={} result={} source={} monotonic_ns={}\n",
 		    kind, variant, lookup ? "lookup" : "create", event, vk::to_string(result), PipelineWorkSourceName(),
@@ -160,6 +165,21 @@ vk::Result CreateAuditedPipeline(const GraphicContext& graphics, const char* kin
 	return create(flags);
 }
 
+bool GuestComputeCompileDiagnosticsOn(const GraphicContext& graphics) {
+	return graphics.guest_pipelines_started.load(std::memory_order_acquire) &&
+	       (graphics.report_compute_compile_defect != nullptr || Common::FrameProfile::On());
+}
+
+void ReportComputeCompileDefect(const GraphicContext& graphics, uint64_t hash) {
+	if (!GuestComputeCompileDiagnosticsOn(graphics)) return;
+	if (graphics.report_compute_compile_defect != nullptr) graphics.report_compute_compile_defect(hash);
+	if (Common::FrameProfile::On()) [[unlikely]] {
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::ComputeCompileDefects);
+		Common::FrameProfile::Tally(Common::FrameProfile::EventKind::Defect, Common::FrameProfile::OpKind::Dispatch,
+		                           hash, "DEFECT: compute pipeline compiled after startup");
+	}
+}
+
 void AuditBinaryCreation(const char* kind, uint64_t variant, bool lookup, std::string_view mode,
                          vk::Result result) {
 	if (!PipelineCompileAuditEnabled()) {
@@ -174,7 +194,6 @@ void AuditBinaryCreation(const char* kind, uint64_t variant, bool lookup, std::s
 
 constexpr uint32_t                MaxComputeBinaryCount = 16;
 constexpr uint32_t                MaxComputeBinaryBytes = 32u << 20;
-constexpr uint32_t                MinComputeBinaryWords = 50'000;
 constexpr std::array<char, 8>     ComputeBinaryMagic {'K', 'Y', 'T', 'Y', 'C', 'B', '1', '\0'};
 std::atomic<uint64_t>             g_compute_binary_files {0};
 
@@ -215,8 +234,35 @@ std::string BinaryLookupText(const BinaryLookup& lookup) {
 	return fmt::format("{}:{}", lookup.reason, vk::to_string(lookup.result));
 }
 
+using DriverClock = std::chrono::steady_clock;
+
+struct DriverCompileTotals {
+	uint64_t calls = 0;
+	DriverClock::duration elapsed {};
+};
+
+constexpr std::array<std::string_view, 4> DriverCompileKinds {"compute", "graphics", "graphics_library", "graphics_link"};
+std::array<DriverCompileTotals, DriverCompileKinds.size()> g_driver_compile_totals;
+std::mutex g_driver_compile_mutex;
+thread_local std::optional<DriverClock::duration> t_driver_call_duration;
+
+auto TimeDriverCall(auto&& create, DriverClock::duration& elapsed) {
+	t_driver_call_duration.reset();
+	const auto started = DriverClock::now();
+	const auto result = create();
+	elapsed = t_driver_call_duration.value_or(DriverClock::now() - started);
+	return result;
+}
+
 void LogDriverCompile(const char* kind, std::string_view file, std::string_view binary, std::string_view cache,
-                      std::chrono::steady_clock::duration elapsed, vk::Result result, bool saved) {
+                      DriverClock::duration elapsed, vk::Result result, bool saved) {
+	const auto slot = std::ranges::find(DriverCompileKinds, std::string_view(kind)) - DriverCompileKinds.begin();
+	{
+		std::scoped_lock lock(g_driver_compile_mutex);
+		auto& totals = g_driver_compile_totals[slot];
+		++totals.calls;
+		totals.elapsed += elapsed;
+	}
 	if (Common::FrameProfile::On()) [[unlikely]] {
 		Common::FrameProfile::Count(Common::FrameProfile::Counter::Compiles);
 		Common::FrameProfile::Count(Common::FrameProfile::Counter::CompileUs,
@@ -224,9 +270,9 @@ void LogDriverCompile(const char* kind, std::string_view file, std::string_view 
 		Common::FrameProfile::Count(Common::FrameProfile::Counter::CompileWords, t_driver_creation.words);
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-pipeline-compile] kind={} {} words={} file={} binary={} cache={} ms={:.1f} result={} saved={}\n", kind,
+	    "[kyty-pipeline-compile] kind={} {} words={} file={} binary={} cache={} ms={:.1f} result={} saved={} module={:016x}\n", kind,
 	    DriverCreationName(), t_driver_creation.words, file, binary, cache,
-	    std::chrono::duration<double, std::milli>(elapsed).count(), vk::to_string(result), saved ? 1 : 0));
+	    std::chrono::duration<double, std::milli>(elapsed).count(), vk::to_string(result), saved ? 1 : 0, t_driver_creation.module));
 }
 
 void LogBinaryRefused(const char* kind, std::string_view file, const std::filesystem::path& path, const BinaryLookup& lookup) {
@@ -309,7 +355,7 @@ struct ComputeBinaryHandles {
 template <class CreateInfo>
 std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::filesystem::path& path,
                                                 const ComputeBinaryHeader& expected, CreateInfo info,
-                                                vk::Pipeline& pipeline, BinaryLookup& lookup) {
+                                                vk::Pipeline& pipeline, BinaryLookup& lookup, bool allow_empty) {
 	lookup = {};
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
 	if (!file) {
@@ -331,9 +377,27 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	std::memcpy(&header, bytes.data(), sizeof(header));
 	lookup.reason = "header";
 	if (header.magic != ComputeBinaryMagic || !header.device.Valid() || !header.pipeline.Valid() ||
-	    header.device != expected.device || header.pipeline != expected.pipeline || header.count == 0 ||
+	    header.device != expected.device || header.pipeline != expected.pipeline ||
+	    (header.count == 0 && !allow_empty) ||
 	    header.count > MaxComputeBinaryCount) {
 		return std::nullopt;
+	}
+	const auto instantiate = [&]() -> std::optional<vk::Result> {
+		const auto result = MemoryTelemetry::Create(device, nullptr, info, pipeline);
+		if (result == vk::Result::eSuccess && pipeline) {
+			lookup = {.reason = "restored"};
+			return result;
+		}
+		if (pipeline) {
+			MemoryTelemetry::Destroy(device, pipeline);
+			pipeline = nullptr;
+		}
+		if (result == vk::Result::eErrorDeviceLost) return result;
+		lookup = {.reason = "driver-pipeline", .result = result};
+		return std::nullopt;
+	};
+	if (header.count == 0) {
+		return bytes.size() == sizeof(header) ? instantiate() : std::nullopt;
 	}
 	size_t offset = sizeof(header);
 	lookup.reason = "records";
@@ -374,7 +438,7 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	ComputeBinaryHandles                   handles(device, header.count);
 	vk::PipelineBinaryHandlesInfoKHR       created {.pipelineBinaryCount = header.count,
 	                                                .pPipelineBinaries   = handles.handles.data()};
-	auto result = device.createPipelineBinariesKHR(&create, nullptr, &created);
+	const auto result = device.createPipelineBinariesKHR(&create, nullptr, &created);
 	if (result == vk::Result::eErrorDeviceLost) {
 		return result;
 	}
@@ -386,20 +450,7 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	                                    .binaryCount       = header.count,
 	                                    .pPipelineBinaries = handles.handles.data()};
 	info.pNext = &binaries;
-	result     = MemoryTelemetry::Create(device, nullptr, info, pipeline);
-	if (result == vk::Result::eSuccess && pipeline) {
-		lookup = {.reason = "restored"};
-		return result;
-	}
-	if (pipeline) {
-		MemoryTelemetry::Destroy(device, pipeline);
-		pipeline = nullptr;
-	}
-	if (result == vk::Result::eErrorDeviceLost) {
-		return result;
-	}
-	lookup = {.reason = "driver-pipeline", .result = result};
-	return std::nullopt;
+	return instantiate();
 }
 
 uint64_t ProcessId() {
@@ -440,8 +491,10 @@ bool WriteComputeBinaryFile(const std::filesystem::path& path, const ComputeBina
 		std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
 		if (file) {
 			file.write(reinterpret_cast<const char*>(&header), sizeof(header));
-			file.write(reinterpret_cast<const char*>(records.data()),
-			           static_cast<std::streamsize>(records.size_bytes()));
+			if (!records.empty()) {
+				file.write(reinterpret_cast<const char*>(records.data()),
+				           static_cast<std::streamsize>(records.size_bytes()));
+			}
 			for (const auto& blob: blobs) {
 				file.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
 			}
@@ -460,13 +513,14 @@ bool WriteComputeBinaryFile(const std::filesystem::path& path, const ComputeBina
 }
 
 bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, ComputeBinaryHeader header,
-                       vk::Pipeline pipeline) {
+                       vk::Pipeline pipeline, bool allow_empty) {
 	const vk::PipelineBinaryCreateInfoKHR create {.pipeline = pipeline};
 	vk::PipelineBinaryHandlesInfoKHR      counted {};
 	if (device.createPipelineBinariesKHR(&create, nullptr, &counted) != vk::Result::eSuccess ||
-	    counted.pipelineBinaryCount == 0 || counted.pipelineBinaryCount > MaxComputeBinaryCount) {
+	    counted.pipelineBinaryCount > MaxComputeBinaryCount) {
 		return false;
 	}
+	if (counted.pipelineBinaryCount == 0) return allow_empty && WriteComputeBinaryFile(path, header, {}, {});
 	ComputeBinaryHandles             handles(device, counted.pipelineBinaryCount);
 	vk::PipelineBinaryHandlesInfoKHR created {.pipelineBinaryCount = counted.pipelineBinaryCount,
 	                                          .pPipelineBinaries   = handles.handles.data()};
@@ -502,10 +556,36 @@ bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, Com
 	return WriteComputeBinaryFile(path, header, records, blobs);
 }
 
+bool PipelineBinaryOnDisk(const std::filesystem::path& path, const ComputeBinaryHeader& expected, bool allow_empty) {
+	std::ifstream file(path, std::ios::binary | std::ios::ate);
+	if (!file) return false;
+	const auto end = static_cast<uint64_t>(file.tellg());
+	if (end < sizeof(ComputeBinaryHeader) || end > MaxComputeBinaryFile) return false;
+	ComputeBinaryHeader header;
+	file.seekg(0);
+	if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) || header.magic != ComputeBinaryMagic ||
+	    header.device != expected.device || header.pipeline != expected.pipeline || header.count > MaxComputeBinaryCount ||
+	    (header.count == 0 && !allow_empty)) {
+		return false;
+	}
+	std::vector<ComputeBinaryRecord> records(header.count);
+	if (header.count != 0 &&
+	    !file.read(reinterpret_cast<char*>(records.data()), static_cast<std::streamsize>(header.count * sizeof(ComputeBinaryRecord)))) {
+		return false;
+	}
+	uint64_t total = sizeof(ComputeBinaryHeader) + header.count * sizeof(ComputeBinaryRecord);
+	for (const auto& record: records) {
+		if (!record.key.Valid() || record.size == 0) return false;
+		total += record.size;
+	}
+	return total == end;
+}
+
 template <class CreateInfo>
 std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphics, CreateInfo info,
-                                                   vk::PipelineCache driver_cache, ComputePipelineCacheMode cache_mode,
-                                                   vk::Pipeline& pipeline, const char*& mode) {
+                                                  ComputePipelineCacheMode cache_mode, vk::Pipeline& pipeline,
+                                                  const char*& mode, const char* kind, bool allow_empty = false,
+                                                  uint64_t shader_hash = 0) {
 	const auto device = graphics.device;
 	info.flags &= ~vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 	vk::PipelineBinaryKeyKHR  exact {};
@@ -519,6 +599,10 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	}
 	const auto path = BinaryCachePath(graphics.compute_pipeline_binary_directory /
 	                                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash()));
+	if (cache_mode == ComputePipelineCacheMode::Probe) {
+		mode = "probe";
+		return PipelineBinaryOnDisk(path, header, allow_empty) ? std::optional(vk::Result::eSuccess) : std::nullopt;
+	}
 	std::optional<BinaryCaptureGate<256>::CaptureLease> capture_lease;
 	uint64_t                                            generation       = 0;
 	bool                                                waited_published = false;
@@ -529,7 +613,6 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		generation       = capture_lease->Generation();
 		waited_published = capture_lease->WaitedPublished();
 	}
-	constexpr const char* kind = std::is_same_v<CreateInfo, vk::ComputePipelineCreateInfo> ? "compute" : "graphics";
 	const auto            name = path.filename().string();
 	BinaryLookup          lookup {.reason = "skipped"};
 	auto&                 last            = t_last_binary_lookup;
@@ -537,7 +620,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	const bool            retry_published = waited_published ||
 	                                        (same_lookup && last.pending_known_miss && last.generation != generation);
 	if (cache_mode != ComputePipelineCacheMode::KnownMiss || retry_published) {
-		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup);
+		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup, allow_empty);
 		if (PipelineCompileAuditEnabled()) {
 			std::string key;
 			for (uint32_t i = 0; i < header.pipeline.size; i++) {
@@ -569,27 +652,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	if (cache_mode == ComputePipelineCacheMode::Lookup) {
 		return std::nullopt;
 	}
-	if (driver_cache && !graphics.pipeline_cache_lookup_enabled) {
-		return std::nullopt;
-	}
 	const char* cache = cache_mode == ComputePipelineCacheMode::KnownMiss ? "miss" : "none";
-	if (cache_mode == ComputePipelineCacheMode::Full && driver_cache) {
-		auto probe = info;
-		probe.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
-		const auto found = MemoryTelemetry::Create(device, driver_cache, probe, pipeline);
-		if (found == vk::Result::eSuccess && pipeline) {
-			mode = "lookup";
-			return found;
-		}
-		if (pipeline) {
-			MemoryTelemetry::Destroy(device, pipeline);
-			pipeline = nullptr;
-		}
-		if (found == vk::Result::eErrorDeviceLost) {
-			return found;
-		}
-		cache = "miss";
-	}
 	const vk::PipelineCreateFlags2CreateInfoKHR flags {
 	    .pNext = info.pNext,
 	    .flags = vk::PipelineCreateFlags2KHR(static_cast<VkPipelineCreateFlags2KHR>(
@@ -597,9 +660,11 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	             vk::PipelineCreateFlagBits2KHR::eCaptureDataKHR};
 	auto capture  = info;
 	capture.pNext = &flags;
-	const auto started = std::chrono::steady_clock::now();
-	const auto result  = MemoryTelemetry::Create(device, nullptr, capture, pipeline);
-	const auto elapsed = std::chrono::steady_clock::now() - started;
+	if constexpr (std::is_same_v<CreateInfo, vk::ComputePipelineCreateInfo>) {
+		ReportComputeCompileDefect(graphics, shader_hash);
+	}
+	DriverClock::duration elapsed {};
+	const auto result = TimeDriverCall([&] { return MemoryTelemetry::Create(device, nullptr, capture, pipeline); }, elapsed);
 	if (result != vk::Result::eSuccess || !pipeline) {
 		if (pipeline) {
 			MemoryTelemetry::Destroy(device, pipeline);
@@ -611,7 +676,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		}
 		return std::nullopt;
 	}
-	const bool saved = SaveComputeBinary(device, path, header, pipeline);
+	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty);
 	if (capture_lease) capture_lease->Finish(saved);
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
@@ -624,7 +689,25 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 }
 
 #if defined(ANYPS5_KYTY)
-static bool PipelineBinariesUsable(const GraphicContext& graphics) {
+void RecordPipelineDriverDuration(std::chrono::steady_clock::duration elapsed) {
+	t_driver_call_duration = elapsed;
+}
+
+void LogDriverCompileSummary(std::string_view scope) {
+	const auto totals = [] {
+		std::scoped_lock lock(g_driver_compile_mutex);
+		return g_driver_compile_totals;
+	}();
+	for (size_t i = 0; i < totals.size(); ++i) {
+		const auto& [calls, elapsed] = totals[i];
+		const double ms = std::chrono::duration<double, std::milli>(elapsed).count();
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-pipeline-compile-summary] scope={} kind={} calls={} driver_ms={:.1f} driver_ms_per_compile={:.1f}\n",
+		    scope, DriverCompileKinds[i], calls, ms, calls != 0 ? ms / static_cast<double>(calls) : 0.0));
+	}
+}
+
+bool PipelineBinariesUsable(const GraphicContext& graphics) {
 	const auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
 	return !graphics.precache_rebuild_vulkan && graphics.compute_pipeline_binaries &&
 	       !graphics.compute_pipeline_binary_directory.empty() && dispatcher.vkGetPipelineKeyKHR != nullptr &&
@@ -632,8 +715,9 @@ static bool PipelineBinariesUsable(const GraphicContext& graphics) {
 	       dispatcher.vkGetPipelineBinaryDataKHR != nullptr && dispatcher.vkReleaseCapturedPipelineDataKHR != nullptr;
 }
 
-bool CanUseComputeBinaries(const GraphicContext& graphics, const ShaderModule& module) {
-	return module.spirv_words >= MinComputeBinaryWords && PipelineBinariesUsable(graphics);
+uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics) {
+	if (!graphics.compute_pipeline_binaries || VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineKeyKHR == nullptr) return 0;
+	return ComputeBinaryDeviceKey(graphics).Hash();
 }
 
 #endif
@@ -829,9 +913,81 @@ std::optional<uint32_t> QueryMeshLdsWgpPadDwords(const GraphicContext& graphics,
 	return MeshLdsWgpPadDwords(usage.ldsUsageSizeInBytes, usage.ldsSizePerLocalWorkGroup, budget);
 }
 
+#if defined(ANYPS5_KYTY)
+static vk::Result CreateLoggedGraphicsPipeline(vk::Device device, vk::PipelineCache cache,
+                                                const vk::GraphicsPipelineCreateInfo& info, vk::Pipeline& pipeline,
+                                                const char* kind = "graphics") {
+	if (info.flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired) {
+		return MemoryTelemetry::Create(device, cache, info, pipeline);
+	}
+	DriverClock::duration elapsed {};
+	const auto result = TimeDriverCall([&] { return MemoryTelemetry::Create(device, cache, info, pipeline); }, elapsed);
+	LogDriverCompile(kind, "-", "off", cache ? "direct" : "none", elapsed, result, false);
+	return result;
+}
+#endif
+
+struct MeshLayerSpecialization {
+	std::array<vk::SpecializationMapEntry, 3> mesh_entries {};
+	std::array<uint32_t, 3>                   mesh_data {};
+	vk::SpecializationInfo                    mesh_info {};
+	vk::SpecializationMapEntry                fragment_entry {};
+	uint32_t                                  fragment_data = 0;
+	vk::SpecializationInfo                    fragment_info {};
+
+	void Configure(uint32_t layer_base, uint32_t layer_count, bool fragment_reads_layer,
+	               uint32_t allocation_dwords = 0) {
+		uint32_t mesh_count = 0;
+		const auto add_mesh = [&](uint32_t id, uint32_t value) {
+			mesh_entries[mesh_count] = {.constantID = id,
+			                            .offset     = mesh_count * static_cast<uint32_t>(sizeof(uint32_t)),
+			                            .size       = sizeof(uint32_t)};
+			mesh_data[mesh_count]    = value;
+			mesh_count++;
+		};
+		if (allocation_dwords != 0u) {
+			add_mesh(ShaderRecompiler::Spirv::MeshAllocationLengthSpecId, allocation_dwords);
+		}
+		if (layer_count != 0u) {
+			add_mesh(ShaderRecompiler::Spirv::MeshLayerBaseSpecId, layer_base);
+			add_mesh(ShaderRecompiler::Spirv::MeshLayerCountSpecId, layer_count);
+		}
+		mesh_info = {.mapEntryCount = mesh_count,
+		             .pMapEntries   = mesh_entries.data(),
+		             .dataSize      = mesh_count * sizeof(uint32_t),
+		             .pData         = mesh_data.data()};
+
+		fragment_entry = {.constantID = ShaderRecompiler::Spirv::MeshLayerBaseSpecId,
+		                  .offset     = 0,
+		                  .size       = sizeof(uint32_t)};
+		fragment_data  = layer_base;
+		fragment_info  = {.mapEntryCount =
+		                      layer_count != 0u && layer_base != 0u && fragment_reads_layer ? 1u : 0u,
+		                  .pMapEntries = &fragment_entry,
+		                  .dataSize    = sizeof(uint32_t),
+		                  .pData       = &fragment_data};
+	}
+
+	[[nodiscard]] const vk::SpecializationInfo* Mesh() const {
+		return mesh_info.mapEntryCount != 0u ? &mesh_info : nullptr;
+	}
+
+	[[nodiscard]] const vk::SpecializationInfo* Fragment() const {
+		return fragment_info.mapEntryCount != 0u ? &fragment_info : nullptr;
+	}
+};
+
+static bool FragmentReadsLayer(const ShaderModule* pixel) {
+	return pixel != nullptr &&
+	       std::ranges::any_of(pixel->info.info.inputs, [](const auto& input) {
+		       return input.kind == ShaderRecompiler::IR::StageInputKind::Layer;
+	       });
+}
+
 static vk::Result PadMeshPipeline(const GraphicContext& graphics, const ShaderModule& module,
                                   vk::PipelineShaderStageCreateInfo& mesh_stage, vk::PipelineCache cache,
-                                  const vk::GraphicsPipelineCreateInfo& info, vk::Pipeline& pipeline) {
+                                  const vk::GraphicsPipelineCreateInfo& info, vk::Pipeline& pipeline,
+                                  uint32_t layer_base, uint32_t layer_count) {
 	uint32_t total_pad = 0;
 	for (unsigned attempt = 0;; ++attempt) {
 		const auto pad = QueryMeshLdsWgpPadDwords(graphics, pipeline, module, total_pad, total_pad == 0);
@@ -840,14 +996,17 @@ static vk::Result PadMeshPipeline(const GraphicContext& graphics, const ShaderMo
 		pipeline = nullptr;
 		if (!pad || attempt == 2) return vk::Result::eErrorInitializationFailed;
 		total_pad += *pad;
-		const uint32_t length = ShaderRecompiler::Spirv::MeshAllocationBaseDwords + total_pad;
-		const vk::SpecializationMapEntry entry {.constantID = ShaderRecompiler::Spirv::MeshAllocationLengthSpecId,
-		                                        .offset = 0, .size = sizeof(length)};
-		const vk::SpecializationInfo spec {.mapEntryCount = 1, .pMapEntries = &entry,
-		                                   .dataSize = sizeof(length), .pData = &length};
-		mesh_stage.pSpecializationInfo = &spec;
+		MeshLayerSpecialization padded;
+		padded.Configure(layer_base, layer_count, false,
+		                 ShaderRecompiler::Spirv::MeshAllocationBaseDwords + total_pad);
+		const auto* saved              = mesh_stage.pSpecializationInfo;
+		mesh_stage.pSpecializationInfo = padded.Mesh();
+#if defined(ANYPS5_KYTY)
+		const auto result = CreateLoggedGraphicsPipeline(graphics.device, cache, info, pipeline);
+#else
 		const auto result = MemoryTelemetry::Create(graphics.device, cache, info, pipeline);
-		mesh_stage.pSpecializationInfo = nullptr;
+#endif
+		mesh_stage.pSpecializationInfo = saved;
 		if (result != vk::Result::eSuccess) return result;
 	}
 }
@@ -993,6 +1152,11 @@ public:
 			tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
 		}
 
+		if (mesh && static_params.mesh_layer_count != 0u) {
+			layer_spec.Configure(static_params.mesh_layer_base, static_params.mesh_layer_count,
+			                     FragmentReadsLayer(pixel));
+		}
+
 		for (size_t i = 0; i < stages.size(); i++) {
 			if (const auto* stage = stages[i]; stage != nullptr && (acquired_stages & (1u << i)) != 0) {
 				const auto handle = AcquireShaderModule(graphics.device, *stage);
@@ -1001,9 +1165,17 @@ public:
 				} else {
 					m_missing = true;
 				}
-				shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
-				                                       .module = handle,
-				                                       .pName  = "main"};
+				const auto                    native = NativeShaderStage(stage->info.stage);
+				const vk::SpecializationInfo* spec   = nullptr;
+				if (native == vk::ShaderStageFlagBits::eMeshEXT) {
+					spec = layer_spec.Mesh();
+				} else if (native == vk::ShaderStageFlagBits::eFragment) {
+					spec = layer_spec.Fragment();
+				}
+				shader_stages[shader_stage_count++] = {.stage               = native,
+				                                       .module              = handle,
+				                                       .pName               = "main",
+				                                       .pSpecializationInfo = spec};
 			}
 		}
 		if (task_module) {
@@ -1120,6 +1292,9 @@ public:
 		if (graphics.attachment_feedback_loop_enabled) {
 			dynamic_states.push_back(vk::DynamicState::eAttachmentFeedbackLoopEnableEXT);
 		}
+		if (graphics.dynamic_depth_clip_enabled) {
+			dynamic_states.push_back(vk::DynamicState::eDepthClipEnableEXT);
+		}
 		dynamic_state.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
 		dynamic_state.pDynamicStates    = dynamic_states.data();
 
@@ -1166,7 +1341,7 @@ public:
 	}
 
 	vk::Result Create(vk::PipelineCache cache, vk::PipelineLayout layout, vk::PipelineCreateFlags flags,
-	                  vk::Pipeline& out) {
+	                  vk::Pipeline& out, bool probe = false) {
 		if (m_missing) return vk::Result::eErrorInitializationFailed;
 		pipeline_info.layout = layout;
 		const ScopedDriverCreation creation(
@@ -1175,27 +1350,39 @@ public:
 		for (const auto* stage: m_stages) {
 			t_driver_creation.words += stage != nullptr ? stage->spirv_words : 0;
 		}
-		const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+		if (PipelineBinariesUsable(m_graphics) && !(m_graphics.fn_get_shader_info && mesh && m_stages[3])) {
+			const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+			const char* mode = "none";
+			pipeline_info.flags = flags;
+			const auto cache_mode = probe    ? ComputePipelineCacheMode::Probe
+			                        : lookup ? ComputePipelineCacheMode::Lookup
+			                                 : ComputePipelineCacheMode::Full;
+			const auto binary = CreatePipelineWithBinary(m_graphics, pipeline_info, cache_mode, out, mode, "graphics");
+			if (probe) return binary.value_or(vk::Result::ePipelineCompileRequired);
+			if (binary) {
+				AuditBinaryCreation("graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key), lookup, mode, *binary);
+				return *binary;
+			}
+		}
+		if (probe) return vk::Result::ePipelineCompileRequired;
+		if ((flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired) &&
+		    (!cache || !m_graphics.pipeline_cache_lookup_enabled)) return vk::Result::ePipelineCompileRequired;
 		const auto create = [&](vk::PipelineCreateFlags create_flags) {
 			pipeline_info.flags = create_flags;
-			const auto result = MemoryTelemetry::Create(m_graphics.device, cache, pipeline_info, out);
+			const auto result = CreateLoggedGraphicsPipeline(m_graphics.device, cache, pipeline_info, out);
 			if (result == vk::Result::eSuccess && m_graphics.fn_get_shader_info && mesh && m_stages[3]) {
-				return PadMeshPipeline(m_graphics, *m_stages[0], shader_stages[0], cache, pipeline_info, out);
+				return PadMeshPipeline(m_graphics, *m_stages[0], shader_stages[0], cache, pipeline_info, out,
+				                       m_key.static_params.mesh_layer_base,
+				                       m_key.static_params.mesh_layer_count);
 			}
 			return result;
 		};
-		const auto started = std::chrono::steady_clock::now();
-		const auto result  = CreateAuditedPipeline(m_graphics, "graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
-		                                           flags, out, create);
-		if (!lookup) {
-			LogDriverCompile("graphics", "-", "off", cache ? "direct" : "none",
-			                 std::chrono::steady_clock::now() - started, result, false);
-		}
-		return result;
+		return CreateAuditedPipeline(m_graphics, "graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
+		                             flags, out, create);
 	}
 
 	vk::Pipeline CreateLibrary(vk::PipelineLayout layout, PipelineLibraryPart part, vk::PipelineCache cache,
-	                           vk::PipelineCreateFlags extra) {
+	                           vk::PipelineCreateFlags extra, bool probe = false) {
 		if (m_missing) return {};
 		using Flag = vk::GraphicsPipelineLibraryFlagBitsEXT;
 		vk::GraphicsPipelineLibraryCreateInfoEXT library {};
@@ -1233,7 +1420,9 @@ public:
 				library.flags = Flag::eFragmentShader;
 				library.pNext = &view_only;
 				pick(true);
-				create.pMultisampleState  = &multisampling;
+				create.pMultisampleState =
+				    FragmentLibraryMultisample(m_key.static_params, FragmentReadsSamples(m_stages[3])) ? &multisampling
+				                                                                                       : nullptr;
 				create.pDepthStencilState = &depth_stencil_info;
 				create.layout             = layout;
 				break;
@@ -1251,12 +1440,33 @@ public:
 			const ScopedDriverCreation creation(
 			    {Name(0, "vs-lib"), Name(1, "hs-lib"), Name(2, "ds-lib"), Name(3, "ps-lib")},
 			    {Hash(0), Hash(1), Hash(2), Hash(3)});
+			const auto flags = create.flags | extra;
+			const auto key = PipelineCache::GraphicsPipelineKeyHash {}(m_key);
+			const bool lookup = static_cast<bool>(extra & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+			std::optional<vk::Result> binary;
+			if (PipelineBinariesUsable(m_graphics)) {
+				const char* mode = "none";
+				create.flags = flags;
+				const auto cache_mode = probe    ? ComputePipelineCacheMode::Probe
+				                        : lookup ? ComputePipelineCacheMode::Lookup
+				                                 : ComputePipelineCacheMode::Full;
+				binary = CreatePipelineWithBinary(m_graphics, create, cache_mode, handle, mode, "graphics_library",
+				                                  create.stageCount == 0);
+				if (probe) {
+					m_on_disk = binary.has_value();
+					return {};
+				}
+				if (binary) AuditBinaryCreation("graphics_library", key, lookup, mode, *binary);
+				m_restored = binary && std::string_view(mode) == "binary";
+			}
+			if (probe) return {};
 			const auto build = [&](vk::PipelineCreateFlags flags) {
 				create.flags = flags;
-				return MemoryTelemetry::Create(m_graphics.device, cache, create, handle);
+				return CreateLoggedGraphicsPipeline(m_graphics.device, cache, create, handle, "graphics_library");
 			};
-			result = CreateAuditedPipeline(m_graphics, "graphics_library", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
-			                               create.flags | extra, handle, build);
+			result = binary ? *binary
+			         : lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled) ? vk::Result::ePipelineCompileRequired
+			         : CreateAuditedPipeline(m_graphics, "graphics_library", key, flags, handle, build);
 		}
 		if (result != vk::Result::eSuccess && result != vk::Result::ePipelineCompileRequired) {
 			Log::WriteToConsoleAndLog(fmt::format("[kyty-gpl] graphics pipeline library {} failed: {}\n",
@@ -1271,17 +1481,22 @@ public:
 	[[nodiscard]] const char* Name(size_t stage, const char* stage_name) const {
 		return m_stages[stage] != nullptr ? stage_name : nullptr;
 	}
+	[[nodiscard]] bool Restored() const { return m_restored; }
+	[[nodiscard]] bool OnDisk() const { return m_on_disk; }
 
 	GraphicContext&                            m_graphics;
 	const GraphicsPipelineKey&                 m_key;
 	const std::array<const ShaderModule*, 4>& m_stages;
 	std::array<const ShaderModule*, 4>        m_acquired {};
 	bool                                       m_missing  = false;
+	bool                                       m_restored = false;
+	bool                                       m_on_disk  = false;
 	bool                                       mesh       = false;
 	bool                                       with_depth = false;
 	vk::ShaderModule                           tess_control_shader_module = nullptr;
 	vk::ShaderModule                           tess_eval_shader_module    = nullptr;
 	vk::ShaderModule                           task_module                = nullptr;
+	MeshLayerSpecialization                    layer_spec;
 	std::array<vk::PipelineShaderStageCreateInfo, 6> shader_stages {};
 	uint32_t                                         shader_stage_count = 0;
 	vk::VertexInputAttributeDescription input_attr[ShaderVertexInputInfo::RES_MAX] {};
@@ -1341,6 +1556,14 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
 	return state.Create(cache, layout.pipeline_layout, flags, out);
 }
 
+bool GraphicsPipelineWholeOnDisk(GraphicContext& graphics, vk::PipelineLayout layout, const GraphicsPipelineKey& key,
+                                 const std::array<const ShaderModule*, 4>& stages) {
+	if (!PipelineBinariesUsable(graphics)) return false;
+	GraphicsPipelineState state(graphics, key, stages, true);
+	vk::Pipeline          none = nullptr;
+	return state.Create(nullptr, layout, {}, none, true) == vk::Result::eSuccess;
+}
+
 BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
     GraphicContext& graphics, vk::PipelineLayout layout, bool, const GraphicsPipelineKey& key,
     const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part, vk::PipelineCache cache,
@@ -1353,7 +1576,19 @@ BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
 	if (!pipeline) {
 		return {};
 	}
-	return {.pipeline = pipeline, .owned_modules = state.ReleaseGeneratedModules()};
+	return {.pipeline = pipeline, .owned_modules = state.ReleaseGeneratedModules(), .restored = state.Restored()};
+}
+
+bool GraphicsPipelineLibraryOnDisk(GraphicContext& graphics, vk::PipelineLayout layout, const GraphicsPipelineKey& key,
+                                   const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part) {
+	if (!PipelineBinariesUsable(graphics) ||
+	    (part != PipelineLibraryPart::PreRasterization && part != PipelineLibraryPart::FragmentShader)) {
+		return false;
+	}
+	GraphicsPipelineState state(graphics, key, stages, part == PipelineLibraryPart::PreRasterization,
+	                            part == PipelineLibraryPart::PreRasterization ? 0x7u : 0x8u);
+	static_cast<void>(state.CreateLibrary(layout, part, nullptr, {}, true));
+	return state.OnDisk();
 }
 
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
@@ -1368,7 +1603,7 @@ vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout l
 	vk::Pipeline handle = nullptr;
 	const auto link = [&](vk::PipelineCreateFlags create_flags) {
 		create.flags = create_flags;
-		return MemoryTelemetry::Create(graphics.device, nullptr, create, handle);
+		return CreateLoggedGraphicsPipeline(graphics.device, nullptr, create, handle, "graphics_link");
 	};
 	const auto result = CreateAuditedPipeline(graphics, "graphics_link", PipelineCache::GraphicsPipelineKeyHash {}(key),
 	                                         flags, handle, link);
@@ -1407,15 +1642,29 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
 	}
 
+	MeshLayerSpecialization layer_spec;
+	if (mesh && static_params.mesh_layer_count != 0u) {
+		layer_spec.Configure(static_params.mesh_layer_base, static_params.mesh_layer_count,
+		                     FragmentReadsLayer(pixel));
+	}
+
 	vk::PipelineShaderStageCreateInfo             shader_stages[4] {};
 	uint32_t                                      shader_stage_count = 0;
 	std::array<std::optional<ShaderModuleUse>, 4> stage_uses;
 	for (size_t i = 0; i < stages.size(); i++) {
 		if (const auto* stage = stages[i]; stage != nullptr) {
 			stage_uses[i].emplace(graphics.device, *stage);
-			shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
-			                                       .module = stage_uses[i]->Get(),
-			                                       .pName  = "main"};
+			const auto                    native = NativeShaderStage(stage->info.stage);
+			const vk::SpecializationInfo* spec   = nullptr;
+			if (native == vk::ShaderStageFlagBits::eMeshEXT) {
+				spec = layer_spec.Mesh();
+			} else if (native == vk::ShaderStageFlagBits::eFragment) {
+				spec = layer_spec.Fragment();
+			}
+			shader_stages[shader_stage_count++] = {.stage               = native,
+			                                       .module              = stage_uses[i]->Get(),
+			                                       .pName               = "main",
+			                                       .pSpecializationInfo = spec};
 		}
 	}
 	if (task_module) {
@@ -1564,6 +1813,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (graphics.attachment_feedback_loop_enabled) {
 		dynamic_states.push_back(vk::DynamicState::eAttachmentFeedbackLoopEnableEXT);
 	}
+	if (graphics.dynamic_depth_clip_enabled) {
+		dynamic_states.push_back(vk::DynamicState::eDepthClipEnableEXT);
+	}
 
 	vk::PipelineDynamicStateCreateInfo dynamic_state {};
 	dynamic_state.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
@@ -1606,7 +1858,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		result = MemoryTelemetry::Create(graphics.device, driver_cache, pipeline_info, pipeline.pipeline);
 	}
 	if (result == vk::Result::eSuccess && graphics.fn_get_shader_info && mesh && pixel) {
-		result = PadMeshPipeline(graphics, vertex, shader_stages[0], driver_cache, pipeline_info, pipeline.pipeline);
+		result = PadMeshPipeline(graphics, vertex, shader_stages[0], driver_cache, pipeline_info, pipeline.pipeline,
+		                         static_params.mesh_layer_base, static_params.mesh_layer_count);
 	}
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, %s 0x%016" PRIx64 ", hs 0x%016" PRIx64
@@ -1681,32 +1934,37 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		const auto started = timing ? Clock::now() : Clock::time_point {};
 #if defined(ANYPS5_KYTY)
 		t_driver_creation.words = module.spirv_words;
+		t_driver_creation.module = module.id;
 		const bool driver_lookup = lookup && graphics.pipeline_cache_lookup_enabled && driver_cache;
 		std::optional<vk::Result> binary;
-		if (CanUseComputeBinaries(graphics, module)) {
-			binary = CreatePipelineWithBinary(graphics, info, driver_cache, cache_mode, pipeline.pipeline, mode);
+		if (PipelineBinariesUsable(graphics)) {
+			binary = CreatePipelineWithBinary(graphics, info, cache_mode, pipeline.pipeline, mode, "compute", false,
+			                                  module.info.shader_hash);
 		}
+		const bool probe = cache_mode == ComputePipelineCacheMode::Probe;
 		if (binary) {
-			AuditBinaryCreation("compute", module.id, lookup, mode, *binary);
+			if (!probe) AuditBinaryCreation("compute", module.id, lookup, mode, *binary);
 			result = *binary;
-		} else if (lookup && !driver_lookup) {
+		} else if (probe || (lookup && !driver_lookup)) {
 			result = vk::Result::ePipelineCompileRequired;
 		} else {
 			const auto create = [&](vk::PipelineCreateFlags flags) {
 				info.flags = flags;
-				return MemoryTelemetry::Create(graphics.device, driver_cache, info, pipeline.pipeline);
-			};
-			const auto created = Clock::now();
-			result = CreateAuditedPipeline(graphics, "compute", module.id, info.flags, pipeline.pipeline, create);
-			if (!lookup) {
-				const char* binary_state = !PipelineBinariesUsable(graphics)                  ? "off"
-				                           : module.spirv_words < MinComputeBinaryWords ? "small"
-				                                                                          : "failed";
+				const auto call = [&] { return MemoryTelemetry::Create(graphics.device, driver_cache, info, pipeline.pipeline); };
+				if (flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired) return call();
+				ReportComputeCompileDefect(graphics, module.info.shader_hash);
+				DriverClock::duration elapsed {};
+				const auto result = TimeDriverCall(call, elapsed);
+				const char* binary_state = PipelineBinariesUsable(graphics) ? "failed" : "off";
 				const char* cache = cache_mode == ComputePipelineCacheMode::KnownMiss ? "miss"
 				                    : driver_cache                                     ? "direct"
 				                                                                       : "none";
-				LogDriverCompile("compute", "-", binary_state, cache, Clock::now() - created, result, false);
-			}
+				LogDriverCompile("compute", "-", binary_state, cache, elapsed, result, false);
+				return result;
+			};
+			const bool verify = !lookup && cache_mode == ComputePipelineCacheMode::Full && driver_cache &&
+			                    GuestComputeCompileDiagnosticsOn(graphics);
+			result = CreateAuditedPipeline(graphics, "compute", module.id, info.flags, pipeline.pipeline, create, verify);
 		}
 #else
 		result = MemoryTelemetry::Create(graphics.device, driver_cache, info, pipeline.pipeline);
@@ -1742,13 +2000,27 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 }
 
+#if defined(ANYPS5_KYTY)
+bool ComputePipelineOnDisk(GraphicContext& graphics, const ShaderModule& module) {
+	if (!PipelineBinariesUsable(graphics)) return false;
+	PipelineCache::Pipeline probe;
+	const bool found = CreateComputePipeline(graphics, probe, module, nullptr, ComputePipelineCacheMode::Probe) ==
+	                   vk::Result::eSuccess;
+	MemoryTelemetry::Destroy(graphics.device, probe.pipeline);
+	graphics.device.destroyPipelineLayout(probe.pipeline_layout, nullptr);
+	graphics.device.destroyDescriptorSetLayout(probe.descriptor_set_layout, nullptr);
+	graphics.device.destroyDescriptorSetLayout(probe.fragment_set_layout, nullptr);
+	return found;
+}
+#endif
+
 bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                          const ShaderModule& module, vk::PipelineCache cache, vk::Result* lookup_result) {
 	if (lookup_result != nullptr) *lookup_result = vk::Result::eErrorFeatureNotPresent;
 	if (graphics.precache_rebuild_vulkan) return false;
 	const bool driver_lookup = graphics.pipeline_cache_lookup_enabled && cache != nullptr;
 #if defined(ANYPS5_KYTY)
-	if (!driver_lookup && !CanUseComputeBinaries(graphics, module)) {
+	if (!driver_lookup && !PipelineBinariesUsable(graphics)) {
 		return false;
 	}
 #else

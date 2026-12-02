@@ -7,6 +7,9 @@ namespace Libs::Graphics {
 
 struct RenderExecutorTestAccess {
 	static void Reset(RenderExecutor& executor) { executor.ResetBindings(); }
+	static void BindImage(RenderExecutor& executor, ImageId id, bool storage) {
+		executor.BindImage(id, storage);
+	}
 	static void BindRenderTarget(RenderExecutor& executor, ImageId id) {
 		(void)executor.BindRenderTarget(id);
 	}
@@ -47,7 +50,28 @@ struct RenderExecutorTestAccess {
 	static vk::DescriptorSet RuntimeTableSet(const RenderExecutor& executor) { return executor.m_runtime_table_set; }
 	using RuntimeTableStats = RenderExecutor::RuntimeTableStats;
 	static RuntimeTableStats RuntimeStats(const RenderExecutor& executor) { return executor.m_runtime_stats; }
+	static size_t            RuntimeAlwaysCount(const RenderExecutor& executor) {
+		return executor.m_runtime_last_state != nullptr ? executor.m_runtime_last_state->always.size() : 0u;
+	}
+	static size_t FixedPendingCount(const RenderExecutor&, const PreparedBindings& prepared) {
+		return prepared.table_state != nullptr
+		           ? static_cast<const RenderExecutor::TableBindingState*>(prepared.table_state)->watch.Pending()
+		           : 0u;
+	}
+	static size_t FixedAlwaysCount(const RenderExecutor&, const PreparedBindings& prepared) {
+		return prepared.table_state != nullptr
+		           ? static_cast<const RenderExecutor::TableBindingState*>(prepared.table_state)->always.size()
+		           : 0u;
+	}
+	static uint64_t FixedCandidates(const RenderExecutor& executor) { return executor.m_table_stats.candidates; }
 	static size_t            RuntimeStates(const RenderExecutor& executor) { return executor.m_runtime_states.size(); }
+	static size_t            RuntimeAlwaysWatchedCount(const RenderExecutor& executor) {
+		return executor.m_runtime_last_state != nullptr ? executor.m_runtime_last_state->always_watched.size() : 0u;
+	}
+	static size_t FixedAlwaysWatchedCount(const RenderExecutor&, const PreparedBindings& prepared) {
+		const auto* state = static_cast<const RenderExecutor::TableBindingState*>(prepared.table_state);
+		return state != nullptr ? state->always_watched.size() : 0u;
+	}
 	static std::vector<vk::DescriptorImageInfo> RuntimeInfos(const RenderExecutor& executor) {
 		return executor.m_runtime_last_state != nullptr ? executor.m_runtime_last_state->infos
 		                                                : std::vector<vk::DescriptorImageInfo> {};

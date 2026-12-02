@@ -5,28 +5,41 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/floatMinMaxProbe.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/presentation/precompileNotice.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <fmt/format.h>
+#include <xxhash.h>
 
 #include <algorithm>
-#include <charconv>
+#include <atomic>
+#include <bit>
 #include <filesystem>
 #include <fstream>
-#include <limits>
+#include <map>
+#include <set>
 #include <span>
 #include <stop_token>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
+#include <direct.h>
+#include <windows.h>
+#else
+#include <sched.h>
+#include <unistd.h>
+#endif
+#include <signal.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -35,7 +48,6 @@
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <thread>
 
 namespace {
@@ -46,28 +58,73 @@ std::mutex g_jobs_mutex;
 std::condition_variable g_jobs_available;
 unsigned g_jobs_active = 0;
 unsigned g_jobs_peak = 0;
-unsigned g_jobs_limit = 4;
+unsigned g_jobs_limit = 1;
 uint64_t g_finished_pipelines = 0;
-std::filesystem::path g_four_job_marker;
+const char* g_four_job_marker = nullptr;
+std::atomic<int> g_signal {0};
+static_assert(std::atomic<int>::is_always_lock_free);
+PFN_vkGetPipelineKeyKHR g_get_pipeline_key = nullptr;
+std::mutex g_binary_keys_mutex;
+std::set<uint64_t> g_binary_keys;
+std::set<uint64_t> g_compute_binary_keys;
+bool g_binary_key_failed = false;
 
-std::filesystem::path Utf8Path(const char* path) {
-	return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(path)));
+void OnStopSignal(int signal) {
+	g_signal.store(signal, std::memory_order_relaxed);
 }
 
-std::filesystem::path MarkerPath(const char* name) {
+unsigned UsableCpus() {
 #ifdef _WIN32
-	const auto wide = std::filesystem::path(name).wstring();
-	const auto* value = _wgetenv(wide.c_str());
-	return value == nullptr ? std::filesystem::path {} : std::filesystem::path(value);
+	DWORD_PTR process_mask = 0;
+	DWORD_PTR system_mask  = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) && process_mask != 0) {
+		return static_cast<unsigned>(std::popcount(static_cast<uintptr_t>(process_mask)));
+	}
+	SYSTEM_INFO info {};
+	GetSystemInfo(&info);
+	return info.dwNumberOfProcessors > 0 ? static_cast<unsigned>(info.dwNumberOfProcessors) : 1u;
 #else
-	const auto* value = std::getenv(name);
-	return value == nullptr ? std::filesystem::path {} : Utf8Path(value);
+	cpu_set_t usable;
+	CPU_ZERO(&usable);
+	if (sched_getaffinity(0, sizeof(usable), &usable) != 0) return 1;
+	return std::max(1, CPU_COUNT(&usable));
 #endif
 }
 
-bool MarkerExists(const std::filesystem::path& marker) {
-	std::error_code error;
-	return !marker.empty() && std::filesystem::exists(marker, error);
+std::string DeviceSignature(const vk::PhysicalDeviceProperties& properties) {
+	std::string uuid;
+	char        byte[3];
+	for (const auto value: properties.pipelineCacheUUID) {
+		std::snprintf(byte, sizeof(byte), "%02x", static_cast<unsigned>(value));
+		uuid += byte;
+	}
+	char ids[32];
+	std::snprintf(ids, sizeof(ids), "%08x:%08x:%08x:", properties.vendorID, properties.deviceID, properties.driverVersion);
+	return ids + uuid;
+}
+
+unsigned EnvCount(const char* name, unsigned fallback) {
+	const char* value = std::getenv(name);
+	const int   count = value != nullptr ? std::atoi(value) : 0;
+	return count > 0 ? static_cast<unsigned>(count) : fallback;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL RecordPipelineKey(VkDevice device, const VkPipelineCreateInfoKHR* info,
+                                                VkPipelineBinaryKeyKHR* key) {
+	const auto result = g_get_pipeline_key(device, info, key);
+	if (info != nullptr) {
+		std::lock_guard lock(g_binary_keys_mutex);
+		if (result == VK_SUCCESS && key->keySize != 0 && key->keySize <= sizeof(key->key)) {
+			const auto hash = XXH3_64bits(key->key, key->keySize);
+			g_binary_keys.insert(hash);
+			const auto* create = static_cast<const VkBaseInStructure*>(info->pNext);
+			if (create != nullptr && create->sType == VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)
+				g_compute_binary_keys.insert(hash);
+		} else {
+			g_binary_key_failed = true;
+		}
+	}
+	return result;
 }
 
 struct DriverComputeTiming {
@@ -98,17 +155,6 @@ struct DriverComputeTiming {
 DriverComputeTiming g_lookup_time;
 DriverComputeTiming g_create_time;
 
-unsigned DriverComputeLimit() {
-	const auto fallback = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
-#ifdef _WIN32
-	constexpr int maximum = 12;
-#else
-	constexpr int maximum = 6;
-#endif
-	const auto* value = std::getenv("KYTY_PRECACHE_DRIVER_JOBS");
-	return value == nullptr ? fallback : static_cast<unsigned>(std::clamp(std::atoi(value), 1, maximum));
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                                                       const VkComputePipelineCreateInfo* infos,
                                                       const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
@@ -116,7 +162,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelin
 	{
 		std::unique_lock lock(g_jobs_mutex);
 		g_jobs_available.wait(lock, [] {
-			if (g_jobs_limit > 4 && MarkerExists(g_four_job_marker)) g_jobs_limit = 4;
+			if (g_four_job_marker && g_jobs_limit > 4 && access(g_four_job_marker, F_OK) == 0) g_jobs_limit = 4;
 			return g_jobs_active < g_jobs_limit;
 		});
 		++g_jobs_active;
@@ -125,6 +171,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelin
 	const auto admitted = std::chrono::steady_clock::now();
 	const auto result = g_create_compute_pipelines(device, cache, count, infos, allocator, pipelines);
 	const auto finished = std::chrono::steady_clock::now();
+	Libs::Graphics::RecordPipelineDriverDuration(finished - admitted);
 	const auto lookup = std::ranges::all_of(std::span(infos, count), [](const auto& info) {
 		return (info.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0;
 	});
@@ -166,6 +213,10 @@ bool SystemContentParamSfoGetString(const char* name, char* value, size_t value_
 }
 }
 
+unsigned int std::thread::hardware_concurrency() noexcept {
+	return EnvCount("KYTY_PRECACHE_CPUS", UsableCpus());
+}
+
 extern "C" void GuestThreadStackMappings_nid_no_patch(std::uintptr_t, std::uintptr_t, void (*)(void*, std::uintptr_t, std::uintptr_t),
                                                       void*) {}
 extern "C" void GuestDeliveryHold_nid_no_patch() {}
@@ -198,9 +249,28 @@ bool ManifestProgressVisible() noexcept { return false; }
 
 struct PipelineCacheTestAccess {
 	static PipelineCache::ManifestBacklog Backlog(const PipelineCache& cache) { return cache.GetManifestBacklog(true); }
-	static void FinalProgress(PipelineCache& cache, bool publish_driver_cache) {
-		cache.ManifestProgress(true);
-		if (publish_driver_cache) cache.CheckpointDriverCache();
+	static void Progress(PipelineCache& cache) { cache.ManifestProgress(true); }
+	static std::vector<const ShaderModule*> ComputeModules(PipelineCache& cache, bool requested_only) {
+		std::vector<const ShaderModule*> modules;
+		const auto add = [&](const ShaderModule& module) {
+			for (const ShaderModule* candidate: {&module, module.plain.get()}) {
+				if (candidate != nullptr && candidate->info.stage == ShaderType::Compute &&
+			    (!requested_only || std::atomic_ref<bool>(candidate->pipeline_requested).load(std::memory_order_relaxed))) {
+					modules.push_back(candidate);
+				}
+			}
+		};
+		while (cache.m_program_lock.flag.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+		for (const auto& [key, program]: cache.m_program_cache) {
+			for (const auto& module: program.modules) add(module);
+		}
+		for (const auto& [key, variants]: cache.m_table_programs) {
+			for (const auto& variant: variants) {
+				if (variant.module) add(*variant.module);
+			}
+		}
+		cache.m_program_lock.flag.clear(std::memory_order_release);
+		return modules;
 	}
 };
 }
@@ -211,21 +281,6 @@ using namespace Libs::Graphics;
 struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override { return false; }
 };
-
-unsigned PositiveSetting(const char* value, unsigned fallback, unsigned maximum) {
-	if (value == nullptr || *value == '\0') return fallback;
-	const std::string_view text(value);
-	unsigned parsed = 0;
-	const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
-	return result.ec == std::errc {} && result.ptr == text.data() + text.size() && parsed != 0 && parsed <= maximum ? parsed : 0;
-}
-
-unsigned WorkerCount() {
-	if (const auto* value = std::getenv("KYTY_PRECACHE_CPUS")) {
-		return std::max(1u, PositiveSetting(value, 6, 64) / 2);
-	}
-	return 3;
-}
 
 template <typename Backlog>
 void ReportProgress(unsigned second, const Backlog& backlog, const Common::HostStats& stats) {
@@ -243,16 +298,178 @@ void ReportProgress(unsigned second, const Backlog& backlog, const Common::HostS
 	std::fputs(row.c_str(), stderr);
 }
 
-int InventoryShaders(const char* assets, const char* destination, std::span<char*> input_images) {
+bool HasComputeProbeInputs() {
+	const auto directory = std::filesystem::path("_PipelineCache");
+	const auto stem = g_title + "_" + g_version;
+	const auto manifest = directory / (stem + ".shared.kpm");
+	const auto code = directory / (stem + ".code");
+	const auto store = directory / (g_title + ".shaders");
 	std::error_code error;
-	const auto root = std::filesystem::canonical(Utf8Path(assets), error);
+	for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+		if (it->path() != manifest && it->path() != code && it->path() != store) return false;
+	}
+	if (error || !std::filesystem::is_regular_file(code, error)) return false;
+	std::ifstream input(manifest);
+	std::string line;
+	if (!std::getline(input, line) || line != "# kyty pipeline manifest v1") return false;
+	bool has_compute = false;
+	while (std::getline(input, line)) {
+		if (line.empty()) continue;
+		const auto stage = line.find(' ', 2);
+		if (!line.starts_with("M ") || stage == std::string::npos || line.compare(stage + 1, 3, "cs ") != 0) return false;
+		has_compute = true;
+	}
+	return input.eof() && has_compute;
+}
+using BinaryFiles = std::map<std::string, std::pair<uintmax_t, std::filesystem::file_time_type>>;
+
+BinaryFiles ListBinaryFiles(const std::filesystem::path& directory) {
+	BinaryFiles     files;
+	std::error_code error;
+	for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+		std::error_code stat;
+		if (!it->is_regular_file(stat)) continue;
+		const auto size = it->file_size(stat);
+		if (stat) continue;
+		const auto time = it->last_write_time(stat);
+		if (!stat) files[it->path().filename().string()] = {size, time};
+	}
+	return files;
+}
+
+size_t ChangedFiles(const BinaryFiles& before, const BinaryFiles& after) {
+	size_t changed = 0;
+	for (const auto& [name, state]: after) {
+		const auto found = before.find(name);
+		if (found == before.end() || found->second != state) changed++;
+	}
+	return changed;
+}
+
+bool PrunePipelineBinaries(const std::filesystem::path& directory, uint64_t device_key,
+                           std::filesystem::file_time_type started) {
+	const auto prefix = fmt::format("{:016x}-", device_key);
+	std::vector<std::filesystem::path> obsolete;
+	std::error_code error;
+	for (const auto key: g_binary_keys) {
+		if (!std::filesystem::is_regular_file(directory / fmt::format("{}{:016x}.bin", prefix, key), error)) return false;
+	}
+	for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+		const auto name = it->path().filename().string();
+		if (!name.starts_with(prefix) || !name.ends_with(".bin") || name.size() != prefix.size() + 20) continue;
+		uint64_t key = 0;
+		if (!ManifestText::ParseNumber(std::string_view(name).substr(prefix.size(), 16), key, 16) ||
+		    g_binary_keys.contains(key)) continue;
+		if (it->is_regular_file(error) && it->last_write_time(error) < started && !error) obsolete.push_back(it->path());
+		if (error) return false;
+	}
+	if (error) return false;
+	size_t removed = 0;
+	for (const auto& path: obsolete) {
+		removed += std::filesystem::remove(path, error);
+		if (error) return false;
+	}
+	std::fprintf(stderr, "kyty_precache: retained %zu pipeline keys and removed %zu stale binary files\n",
+	             g_binary_keys.size(), removed);
+	return true;
+}
+
+size_t CreateEach(GraphicContext& graphics, const std::vector<const ShaderModule*>& modules, unsigned threads,
+                  ComputePipelineCacheMode mode) {
+	std::atomic<size_t> next {0};
+	std::atomic<size_t> failed {0};
+	std::atomic<size_t> done {0};
+	std::vector<std::thread> pool;
+	for (unsigned t = 0; t < threads; t++) {
+		pool.emplace_back([&] {
+			for (size_t i = next++; i < modules.size() && g_signal.load(std::memory_order_relaxed) == 0; i = next++) {
+				PipelineCache::Pipeline pipeline;
+				const auto result = CreateComputePipeline(graphics, pipeline, *modules[i], nullptr, mode);
+				const bool ok = mode == ComputePipelineCacheMode::Lookup
+				                    ? result == vk::Result::ePipelineCompileRequired && !pipeline.pipeline
+				                    : result == vk::Result::eSuccess && pipeline.pipeline;
+				if (!ok) failed++;
+				MemoryTelemetry::Destroy(graphics.device, pipeline.pipeline);
+				graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+				graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+				graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+				done++;
+			}
+		});
+	}
+	for (auto& thread: pool) thread.join();
+	return failed + (modules.size() - done);
+}
+
+bool EnsureComputeBinaries(GraphicContext& graphics, PipelineCache& cache, unsigned workers, uint64_t device_key,
+                           bool probe) {
+	const auto& directory = graphics.compute_pipeline_binary_directory;
+	if (!PipelineBinariesUsable(graphics)) {
+		std::fprintf(stderr, "kyty_precache: compute pipeline binaries unavailable\n");
+		return false;
+	}
+	std::vector<const ShaderModule*> modules;
+	for (const auto* module: PipelineCacheTestAccess::ComputeModules(cache, !probe)) modules.push_back(module);
+	const unsigned threads = std::max(1u, std::min(workers, 6u));
+	if (probe) {
+		std::error_code error;
+		const bool exists = std::filesystem::exists(directory, error);
+		if (error || (exists && !std::filesystem::is_empty(directory, error))) return false;
+		const auto failed = CreateEach(graphics, modules, threads, ComputePipelineCacheMode::Lookup);
+		std::fprintf(stderr, "kyty_precache: probed %zu compute recipes, %zu failed\n", modules.size(), failed);
+		return failed == 0 && !g_binary_key_failed;
+	}
+	const auto     before  = ListBinaryFiles(directory);
+	const auto     start   = std::chrono::steady_clock::now();
+	const size_t   failed  = CreateEach(graphics, modules, threads, ComputePipelineCacheMode::Full);
+	const auto     written = ListBinaryFiles(directory);
+	const size_t   check_failed = failed == 0 ? CreateEach(graphics, modules, threads, ComputePipelineCacheMode::Full) : 0;
+	const auto     after   = ListBinaryFiles(directory);
+	const size_t   changed = ChangedFiles(written, after);
+	size_t missing = 0;
+	{
+		std::lock_guard lock(g_binary_keys_mutex);
+		for (const auto key: g_compute_binary_keys) {
+			missing += !after.contains(fmt::format("{:016x}-{:016x}.bin", device_key, key));
+		}
+	}
+	const bool complete = g_signal.load(std::memory_order_relaxed) == 0 && failed == 0 && check_failed == 0 && changed == 0 &&
+	                      missing == 0;
+	std::fprintf(stderr,
+	             "kyty_precache: compute binaries: %zu compute pipelines, %zu files before, %zu written now, %zu failed, "
+	             "check: %zu failed, %zu files still changing, %zu missing, %.1f s: %s\n",
+	             modules.size(), before.size(), ChangedFiles(before, written), failed, check_failed, changed, missing,
+	             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+	             complete ? "compute binaries complete" : "compute binaries incomplete");
+	return complete;
+}
+
+int InventoryShaders(const char* assets, const char* destination, std::span<char*> input_images, uint32_t threads) {
+	std::error_code error;
+	const auto root = std::filesystem::canonical(assets, error);
 	if (error || !std::filesystem::is_directory(root, error)) {
 		std::fprintf(stderr, "kyty_precache: inventory requires a readable assets directory\n");
 		return 66;
 	}
+	size_t symlinks = 0;
+	std::error_code walk_error;
+	for (std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::none, walk_error), end;
+	     !walk_error && it != end; it.increment(walk_error)) {
+		std::error_code link_error;
+		if (it->is_symlink(link_error) && !link_error) {
+			symlinks++;
+		}
+	}
+	if (symlinks != 0) {
+		std::fprintf(stderr,
+		             "kyty_precache: %s contains %zu symbolic link(s); inventory skips links inside the assets tree, "
+		             "pass the real assets directory instead\n",
+		             root.string().c_str(), symlinks);
+		return 66;
+	}
 	std::vector<std::filesystem::path> images;
 	for (const auto* image: input_images) {
-		auto path = std::filesystem::canonical(Utf8Path(image), error);
+		auto path = std::filesystem::canonical(image, error);
 		if (error || !std::filesystem::is_regular_file(path, error)) {
 			std::fprintf(stderr, "kyty_precache: inventory image must be a readable file\n");
 			return 66;
@@ -262,7 +479,7 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 			images.push_back(std::move(path));
 		}
 	}
-	const auto output = std::filesystem::weakly_canonical(Utf8Path(destination), error);
+	const auto output = std::filesystem::weakly_canonical(destination, error);
 	if (error || std::mismatch(root.begin(), root.end(), output.begin(), output.end()).first == root.end() ||
 	    !std::filesystem::create_directory(output, error)) {
 		std::fprintf(stderr, "kyty_precache: inventory requires a new output directory outside the assets directory\n");
@@ -277,7 +494,7 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 	std::ofstream shipped_recipes(shipped_path, std::ios::binary);
 	std::ofstream report(report_path);
 	const bool written = code_store && creation_records && shipped_recipes && report &&
-	                     WriteShaderInventory(root, images, code_store, creation_records, shipped_recipes, report);
+	                     WriteShaderInventory(root, images, code_store, creation_records, shipped_recipes, report, threads);
 	code_store.close();
 	creation_records.close();
 	shipped_recipes.close();
@@ -294,53 +511,135 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 
 }
 
-int PrepareComputeRecipe(const char* signatures);
-int WidenComputeRecipeImages(const char* signatures, const char* output, std::string_view from_capacity);
+int PrepareComputeRecipe(const char* signatures, const char* function_path);
 
-int PrecacheMain(int argc, char** argv) {
-	if (argc > 1 && std::strcmp(argv[1], "--widen-compute-image-slots") == 0) {
-		if (argc == 5) return WidenComputeRecipeImages(argv[2], argv[3], argv[4]);
-		std::fputs("usage: kyty_precache --widen-compute-image-slots <signatures.kpm> <new-output.kpm> <source-capacity>\n",
-		           stderr);
-		return 64;
-	}
+static int PrecacheMain(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "--inventory") == 0) {
-		if (argc >= 4) return InventoryShaders(argv[2], argv[3], {argv + 4, static_cast<size_t>(argc - 4)});
-		std::fprintf(stderr, "usage: kyty_precache --inventory <assets-directory> <new-output-directory> [image ...]\n");
+		int first = 2;
+		uint32_t threads = 0;
+		if (argc > first && std::strncmp(argv[first], "--jobs=", 7) == 0) {
+			char* end = nullptr;
+			const auto value = std::strtoul(argv[first] + 7, &end, 10);
+			if (end == argv[first] + 7 || *end != '\0' || value == 0 || value > 1024) {
+				std::fprintf(stderr, "kyty_precache: --jobs needs a count from 1 to 1024\n");
+				return 64;
+			}
+			threads = static_cast<uint32_t>(value);
+			first++;
+		}
+		if (argc >= first + 2) {
+			return InventoryShaders(argv[first], argv[first + 1], {argv + first + 2, static_cast<size_t>(argc - first - 2)}, threads);
+		}
+		std::fprintf(stderr, "usage: kyty_precache --inventory [--jobs=N] <assets-directory> <new-output-directory> [image ...]\n");
 		return 64;
 	}
-	if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "--prepare-compute") == 0) {
-#ifdef _WIN32
-		_setmode(_fileno(stdin), _O_BINARY);
-#endif
-		return PrepareComputeRecipe(argc == 3 ? argv[2] : nullptr);
+	if (argc > 1 && std::strcmp(argv[1], "--prepare-compute") == 0) {
+		const char* functions = nullptr;
+		int         next      = 2;
+		if (argc > next && std::strncmp(argv[next], "--functions=", 12) == 0) functions = argv[next++] + 12;
+		if (argc > next + 1) return 64;
+		return PrepareComputeRecipe(argc == next + 1 ? argv[next] : nullptr, functions);
+	}
+	if (argc < 4) {
+		std::fprintf(stderr, "usage: kyty_precache <work directory> <title id> <version> [seconds=3600] "
+		                     "[--modules-only] [--exclude-device signature] [--expected-device signature] "
+		                     "[--compute-binaries] [--binary-index] [--compute-key-probe] [--prune-binaries]\n");
+		return 64;
 	}
 	const char* excluded_device = nullptr;
-	if (argc >= 6 && std::strcmp(argv[argc - 2], "--exclude-device") == 0) {
-		excluded_device = argv[argc - 1];
-		argc -= 2;
+	const char* expected_device = nullptr;
+	bool modules_only = false;
+	bool compute_binaries = false;
+	bool binary_index = false;
+	bool compute_key_probe = false;
+	bool prune_binaries = false;
+	int limit = 3600;
+	int arg = 4;
+	if (arg < argc && argv[arg][0] != '-') limit = std::atoi(argv[arg++]);
+	for (; arg < argc; arg++) {
+		const std::string_view option = argv[arg];
+		if (option == "--modules-only") {
+			modules_only = true;
+		} else if (option == "--compute-binaries") {
+			compute_binaries = true;
+		} else if (option == "--binary-index") {
+			binary_index = true;
+		} else if (option == "--compute-key-probe") {
+			compute_key_probe = true;
+		} else if (option == "--prune-binaries") {
+			prune_binaries = true;
+			binary_index = true;
+		} else if (option == "--exclude-device" && arg + 1 < argc) {
+			excluded_device = argv[++arg];
+		} else if (option == "--expected-device" && arg + 1 < argc) {
+			expected_device = argv[++arg];
+		} else {
+			std::fprintf(stderr, "kyty_precache: unknown or incomplete option %s\n", argv[arg]);
+			return 64;
+		}
 	}
-	if (argc < 4 || argc > 6 || (argc == 6 && std::strcmp(argv[5], "--modules-only") != 0)) {
-		std::fprintf(stderr, "usage: kyty_precache <dossier contenant _PipelineCache> <TITLE_ID> <APP_VER> [secondes max=3600] [--modules-only]\n");
-		return 64;
-	}
+	if (limit <= 0 || (modules_only && (compute_binaries || binary_index)) ||
+	    (compute_key_probe && (modules_only || compute_binaries || binary_index))) return 64;
 	g_title   = argv[2];
 	g_version = argv[3];
-	const auto limit = PositiveSetting(argc > 4 ? argv[4] : nullptr, 3600, std::numeric_limits<int>::max());
-	if (limit == 0) {
-		std::fputs("kyty_precache: time limit must be a positive number of seconds\n", stderr);
-		return 64;
-	}
-	std::error_code directory_error;
-	std::filesystem::current_path(Utf8Path(argv[1]), directory_error);
-	if (directory_error) {
-		std::fprintf(stderr, "kyty_precache: cannot enter %s (%s)\n", argv[1], directory_error.message().c_str());
+#ifdef _WIN32
+	if (_chdir(argv[1]) != 0) {
+#else
+	if (chdir(argv[1]) != 0) {
+#endif
+		std::perror(argv[1]);
 		return 2;
+	}
+	if (compute_key_probe && !HasComputeProbeInputs()) {
+		std::fprintf(stderr, "kyty_precache: key probe requires code and a compute-only manifest in the probe cache\n");
+		return 65;
+	}
+#ifdef _WIN32
+	::signal(SIGTERM, OnStopSignal);
+	::signal(SIGINT, OnStopSignal);
+#else
+	struct sigaction stop {};
+	stop.sa_handler = OnStopSignal;
+	stop.sa_flags = SA_RESETHAND;
+	sigemptyset(&stop.sa_mask);
+	sigaction(SIGTERM, &stop, nullptr);
+	sigaction(SIGINT, &stop, nullptr);
+#endif
+	const char* driver_cache_path = std::getenv("__GL_SHADER_DISK_CACHE_PATH");
+	const char* driver_cache_app  = std::getenv("__GL_SHADER_DISK_CACHE_APP_NAME");
+	const char* driver_cache_on   = std::getenv("__GL_SHADER_DISK_CACHE");
+	const bool  keep_driver_cache = driver_cache_path != nullptr && *driver_cache_path != '\0' &&
+	                               driver_cache_app != nullptr && *driver_cache_app != '\0' &&
+	                               (driver_cache_on == nullptr || std::strcmp(driver_cache_on, "0") != 0);
+	if (keep_driver_cache) {
+#ifdef _WIN32
+		if (_putenv_s("DISPLAY", "") != 0 || _putenv_s("XAUTHORITY", "") != 0) {
+#else
+		if (unsetenv("DISPLAY") != 0 || unsetenv("XAUTHORITY") != 0) {
+#endif
+			std::perror("kyty_precache: could not clear DISPLAY for the shared NVIDIA shader disk cache");
+			return 3;
+		}
+		std::fprintf(stderr, "kyty_precache: driver disk cache %s, application %s\n", driver_cache_path, driver_cache_app);
+#ifdef _WIN32
+	} else if (_putenv_s("__GL_SHADER_DISK_CACHE", "0") != 0) {
+#else
+	} else if (setenv("__GL_SHADER_DISK_CACHE", "0", 1) != 0) {
+#endif
+		std::perror("kyty_precache: could not disable the NVIDIA shader disk cache");
+		return 3;
+	} else {
+		std::fprintf(stderr, "kyty_precache: driver disk cache off\n");
 	}
 	Common::InitializeThreads();
 	KytyShim::StartRuntime();
+	const auto shader_store = ShaderStorePath();
+	if (prune_binaries && (shader_store.empty() || std::filesystem::exists(shader_store))) {
+		std::fprintf(stderr, "kyty_precache: pruning requires replay into a fresh shader store\n");
+		return 65;
+	}
 	GraphicContext graphics;
-	std::string    error;
+	std::string error;
 	if (!CreatePrecacheVulkan(graphics, error)) {
 		std::fprintf(stderr, "kyty_precache: %s\n", error.c_str());
 		return 3;
@@ -350,84 +649,133 @@ int PrecacheMain(int argc, char** argv) {
 	if (graphics.precache_rebuild_vulkan) {
 		std::fputs("kyty_precache: populating the explicit Vulkan cache through pipeline creation\n", stderr);
 	}
-	if (excluded_device) {
-		const auto& device = graphics.GetPhysicalDeviceProperties();
-		auto key = fmt::format("KytyPC2:{:08x}:{:08x}:{:08x}:", device.vendorID, device.deviceID, device.driverVersion);
-		for (auto byte: device.pipelineCacheUUID) key += fmt::format("{:02x}", byte);
-		if (key == excluded_device) {
-			std::fprintf(stderr, "kyty_precache: batch contains quarantined compute programs for this device\n");
-			return 77;
-		}
+	const auto& properties = graphics.GetPhysicalDeviceProperties();
+	const auto signature = DeviceSignature(properties);
+	const auto driver_id = static_cast<uint32_t>(graphics.driver_id);
+	const auto device_key = ComputeBinaryDeviceKeyHash(graphics);
+	std::fprintf(stderr, "kyty_precache: device key %016llx, signature %s, driver id %u\n",
+	             static_cast<unsigned long long>(device_key), signature.c_str(), driver_id);
+	if (expected_device && signature != expected_device) {
+		std::fprintf(stderr, "kyty_precache: device signature %s differs from the game's %s\n", signature.c_str(), expected_device);
+		std::fflush(stderr);
+		std::_Exit(12);
+	}
+	if (excluded_device && "KytyPC2:" + signature == excluded_device) {
+		std::fprintf(stderr, "kyty_precache: batch contains quarantined compute programs for this device\n");
+		return 77;
 	}
 	KytyShim::ReportNativeRayTracing(graphics);
-	g_jobs_limit = DriverComputeLimit();
-	const auto workers = WorkerCount();
-	const auto stop_marker = MarkerPath("KYTY_PRECACHE_STOP_MARKER");
-	g_four_job_marker = MarkerPath("KYTY_PRECACHE_FOUR_JOB_MARKER");
-	g_create_compute_pipelines = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
-	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = CreateComputePipelines;
-	std::fprintf(stderr, "kyty_precache: GPU %s, store %s\n", graphics.physical_device_properties.deviceName.data(),
-	             ShaderStorePath().string().c_str());
-	std::fprintf(stderr, "kyty_precache: manifest workers=%u compute driver limit=%u\n",
-	             workers, g_jobs_limit);
-	ShaderRecompiler::IR::SetComputeIndirectFloors(256, 8);
-	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
+	if (compute_key_probe) static_cast<void>(ProbeFloatMinMax(graphics));
+	const unsigned cpus = UsableCpus();
+	const auto threads = std::min(cpus, std::max(1u, std::thread::hardware_concurrency() / 2));
+	const auto* legacy_jobs = std::getenv("KYTY_PRECACHE_DRIVER_JOBS");
+	const unsigned legacy_limit = legacy_jobs ? static_cast<unsigned>(std::clamp(std::atoi(legacy_jobs), 1, 6)) : 0;
+	const unsigned workers = std::min(cpus, EnvCount("KYTY_PRECACHE_WORKERS", legacy_limit ? threads : cpus));
+	g_jobs_limit = legacy_limit ? std::min(workers, legacy_limit) : workers;
+	g_four_job_marker = std::getenv("KYTY_PRECACHE_FOUR_JOB_MARKER");
+	auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
+	g_create_compute_pipelines = dispatcher.vkCreateComputePipelines;
+	dispatcher.vkCreateComputePipelines = CreateComputePipelines;
+	if ((binary_index || compute_binaries || compute_key_probe) &&
+	    graphics.compute_pipeline_binaries && dispatcher.vkGetPipelineKeyKHR) {
+		g_get_pipeline_key = dispatcher.vkGetPipelineKeyKHR;
+		dispatcher.vkGetPipelineKeyKHR = RecordPipelineKey;
+	}
+	std::fprintf(stderr, "kyty_precache: GPU %s, store %s\n", properties.deviceName.data(), shader_store.string().c_str());
+	std::fprintf(stderr, "kyty_precache: manifest workers=%u compute driver limit=%u\n", workers, g_jobs_limit);
+	ShaderRecompiler::IR::ConfigureRecompiler();
+	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
 	NoImageHeap heap;
+	bool drained = false;
 	bool completed = false;
-	bool stopped = false;
-	const auto  start = std::chrono::steady_clock::now();
+	bool binaries_complete = !compute_binaries && !compute_key_probe;
+	const auto started_writing = std::filesystem::file_time_type::clock::now();
+	const auto start = std::chrono::steady_clock::now();
 	{
 		MasterSemaphore timeline(graphics);
 		DescriptorHeap descriptors(graphics, timeline);
-		PipelineCache cache(graphics, &heap, ShaderStorePath(), argc != 6, g_jobs_limit, workers, PipelineCache::StoreWarmup::Eager);
+		std::fprintf(stderr, "kyty_precache: run-time image tables: %u sampled images per dispatch\n", graphics.runtime_table_limit);
+		PipelineCache cache(graphics, &heap, shader_store, !modules_only && !compute_key_probe,
+		                    g_jobs_limit, workers, PipelineRetention::ReleaseSaved, PipelineCache::StoreWarmup::Eager);
 		std::fprintf(stderr, "kyty_precache: WarmUp done after %.1f s\n",
 		             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 		Common::HostStatsSampler stats;
 		uint32_t idle = 0;
-		for (unsigned second = 0; second < limit;) {
+		bool draining = false;
+		for (int second = 0; ; second++) {
 			std::this_thread::sleep_for(std::chrono::seconds(1));
-			const auto elapsed = std::chrono::steady_clock::now() - start;
-			const auto previous = second;
-			second = static_cast<unsigned>(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count());
+			if (!draining && (g_signal.load(std::memory_order_relaxed) != 0 || second >= limit)) {
+				cache.StopManifestAdmission();
+				draining = true;
+			}
 			const auto backlog = PipelineCacheTestAccess::Backlog(cache);
 			const bool empty = backlog.modules == 0 && backlog.pipelines == 0 && backlog.running == 0 && !backlog.scanning;
-			ReportProgress(second, backlog, stats.Sample());
-			if (previous == 0 || previous / 5 < second / 5 || empty) {
+			ReportProgress(static_cast<unsigned>(second), backlog, stats.Sample());
+			if (second % 5 == 0 || empty || draining) {
 				std::fprintf(stderr,
-				             "kyty_precache: %u s, modules en file %u (dont calculs %u), pipelines en file %u, en cours %u, scan %d, "
-				             "modules faits %llu, pipelines faits %llu\n",
+				             "kyty_precache: %d s, queued modules %u (compute %u), queued pipelines %u, running %u, scan %d, "
+				             "modules done %llu, pipelines done %llu\n",
 				             second, backlog.modules, backlog.compute_modules, backlog.pipelines, backlog.running,
 				             backlog.scanning ? 1 : 0, static_cast<unsigned long long>(backlog.modules_done),
 				             static_cast<unsigned long long>(backlog.pipelines_done));
 			}
-			if (MarkerExists(stop_marker)) {
-				stopped = true;
-				break;
-			}
+			if (draining && backlog.running == 0 && !backlog.scanning) break;
 			idle = empty ? idle + 1 : 0;
-			if (idle >= 3) {
+			if (!draining && idle >= 3) {
+				drained = true;
 				completed = backlog.modules_total != 0 && cache.WaitForManifestCompletion(std::chrono::milliseconds(0));
 				break;
 			}
 		}
-		if (!completed) cache.StopManifestAdmission();
-		PipelineCacheTestAccess::FinalProgress(cache, completed && argc != 6);
-		std::fputs("kyty_precache: draining and saving\n", stderr);
+		PipelineCacheTestAccess::Progress(cache);
+		if (compute_binaries && drained && g_signal.load(std::memory_order_relaxed) == 0) {
+			binaries_complete = EnsureComputeBinaries(graphics, cache, workers, device_key, false);
+		} else if (compute_key_probe && completed && g_get_pipeline_key && g_signal.load(std::memory_order_relaxed) == 0) {
+			binaries_complete = EnsureComputeBinaries(graphics, cache, workers, device_key, true);
+		}
+		if (!compute_key_probe) {
+			cache.Save();
+			std::fprintf(stderr, "kyty_precache: saved after %.1f s\n",
+			             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+		}
 	}
-	std::fprintf(stderr, "kyty_precache: shutdown after %.1f s\n",
-	             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+	static_cast<void>(graphics.device.waitIdle());
+	if (graphics.image_heap_layout) graphics.device.destroyDescriptorSetLayout(graphics.image_heap_layout);
+	graphics.device.destroy();
+	graphics.instance.destroy();
+	const int stopped = g_signal.load(std::memory_order_relaxed);
+	const bool index_complete = stopped == 0 && completed && binaries_complete && device_key != 0 &&
+	                            g_get_pipeline_key && !g_binary_key_failed && !g_binary_keys.empty();
+	if (prune_binaries && (!index_complete ||
+	                       !PrunePipelineBinaries(graphics.compute_pipeline_binary_directory, device_key,
+	                                              started_writing))) {
+		std::fprintf(stderr, "kyty_precache: could not prune pipeline binaries from a complete replay\n");
+		binaries_complete = false;
+	}
+	if (compute_key_probe && (g_create_time.calls != 0 || g_lookup_time.calls != 0)) {
+		std::fprintf(stderr, "kyty_precache: unexpected pipeline creation during key probe\n");
+		binaries_complete = false;
+	}
+	if ((binary_index || compute_key_probe) && index_complete && binaries_complete) {
+		std::fprintf(stderr, "kyty_precache: compute binary index %016llx %zu\n",
+		             static_cast<unsigned long long>(device_key), g_binary_keys.size());
+		for (const auto key: g_binary_keys) {
+			std::fprintf(stderr, "kyty_precache: compute binary key %016llx-%016llx.bin\n",
+			             static_cast<unsigned long long>(device_key), static_cast<unsigned long long>(key));
+		}
+	}
 	g_lookup_time.Report("lookup");
 	g_create_time.Report("create");
 	std::fprintf(stderr, "kyty_precache: compute_driver_peak=%u\n", g_jobs_peak);
 	std::fprintf(stderr, "kyty_precache: done\n");
 	std::fflush(stderr);
-	std::_Exit(completed ? 0 : stopped ? 130 : 124);
+	std::_Exit(stopped ? 128 + stopped : drained && binaries_complete && completed ? 0 : 124);
 }
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
 	std::vector<std::string> values;
-	std::vector<char*> arguments;
+	std::vector<char*>       arguments;
 	values.reserve(argc);
 	arguments.reserve(argc);
 	for (int i = 0; i < argc; ++i) {

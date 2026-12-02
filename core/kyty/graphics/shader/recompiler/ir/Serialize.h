@@ -175,7 +175,9 @@ template <class S, class T> void Io(S& io, T& value) {
 KYTY_IO_FIELDS(MemoryInfo, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x,
                y, z)
 KYTY_IO_FIELDS(BufferWriteSpan, a, b)
-KYTY_IO_FIELDS(BufferResource, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v)
+KYTY_IO_FIELDS(BufferReachAffine, a, b, c, d, e)
+KYTY_IO_FIELDS(BufferReachTerm, a, b, c, d)
+KYTY_IO_FIELDS(BufferResource, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w)
 template <class Stream, class... Fields>
 void IoExtendedResources(Stream& io, Fields&... fields) {
 	if constexpr (requires { io.shader_info_has_extended_resources; }) {
@@ -272,10 +274,10 @@ KYTY_IO_FIELDS(ResourceSpecialization::Sampler, a, b, c)
 KYTY_IO_FIELDS(ResourceSpecialization, a, b, c)
 template <class Stream, Is<Bindings> Object>
 void Io(Stream& io, Object& object) {
-	auto& [counts, mask, push, dispatch, ray_query, offset, table, clip, mips, strides,
+	auto& [counts, mask, push, dispatch, ray_query, offset, table, clip, draw_words, mips, strides,
 	       formats, banks, runtime_tables, generic, uniform, uniform_index] = object;
 	IoAll(io, counts, mask, push, dispatch, ray_query, offset, table);
-	IoExtendedResources(io, clip);
+	IoExtendedResources(io, clip, draw_words);
 	constexpr uint32_t extended = 1u << 31;
 	uint32_t encoded_strides = strides | (generic ? extended : 0u);
 	IoAll(io, mips, encoded_strides);
@@ -293,7 +295,7 @@ KYTY_IO_FIELDS(BdaReadWord, a, b)
 KYTY_IO_FIELDS(BdaReadSpan, a, b, c, d, e)
 KYTY_IO_FIELDS(BdaReadPlan, a, b)
 KYTY_IO_FIELDS(CompiledShaderInfo, a, b, c, d, e, f, g, h, i, j, k)
-KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
+KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v)
 #if defined(ANYPS5_KYTY)
 KYTY_IO_FIELDS(ShaderTessellationInputInfo, a, b, c, d, e, f, g, h, i, j)
 #else

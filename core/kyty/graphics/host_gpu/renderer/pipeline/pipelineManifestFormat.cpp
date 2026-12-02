@@ -2,7 +2,11 @@
 #include "common/parallelFor.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
 
 #include <algorithm>
@@ -42,9 +46,9 @@ static_assert(sizeof(ShaderComputeInputInfo) == 104, "name the new field");
 static_assert(sizeof(PipelineRenderingState) == 44, "name the new field");
 static_assert(sizeof(PipelineVertexInputState) == 322, "name the new field");
 #if defined(ANYPS5_KYTY)
-static_assert(sizeof(PipelineStaticParameters) == 122, "name the new field");
+static_assert(sizeof(PipelineStaticParameters) == 130, "name the new field");
 #else
-static_assert(sizeof(PipelineStaticParameters) == 118, "name the new field");
+static_assert(sizeof(PipelineStaticParameters) == 126, "name the new field");
 #endif
 
 std::string_view TrimPrefix(std::string_view name, std::string_view prefix) {
@@ -405,68 +409,6 @@ void VisitVertexInput(V& v, ShaderVertexInputInfo& info, const ShaderVertexInput
 	v.Dec("tdom", domain, base.tess.domain);
 	v.Dec("tpart", partitioning, base.tess.partitioning);
 	v.Dec("ttopo", output_topology, base.tess.output_topology);
-	if constexpr (!V::Reading) {
-		if (resources_num > 0) {
-			std::string text;
-			for (int i = 0; i < resources_num; i++) {
-				const auto& [fields] = resources[i];
-				const auto& [register_start, registers_num, attr_id, fetch_index, buffer_index] =
-				    resources_dst[i];
-				text += fmt::format("{}{:x}.{}.{:x}.{}.{}.{}.{}.{}", i == 0 ? "" : ",", fields[1],
-				                    fields[2], fields[3], register_start, registers_num, attr_id,
-				                    fetch_index, buffer_index);
-			}
-			v.Value("attr", text);
-		}
-		if (buffers_num > 0) {
-			std::string text;
-			for (int i = 0; i < buffers_num; i++) {
-				const auto& [addr, stride, num_records, fetch_index] = buffers[i];
-				text +=
-				    fmt::format("{}{}.{}.{}", i == 0 ? "" : ",", stride, num_records, fetch_index);
-			}
-			v.Value("vbuf", text);
-		}
-	} else {
-		const auto tuples = [&](std::string_view key, auto&& parse) -> int {
-			const auto text = v.Find(key);
-			if (!text) return 0;
-			const auto items = Split(*text, ',');
-			v.ok             = v.ok && items.size() <= ShaderVertexInputInfo::RES_MAX;
-			for (size_t i = 0; v.ok && i < items.size(); i++) {
-				parse(i, Split(items[i], '.'));
-			}
-			return static_cast<int>(items.size());
-		};
-		resources_num = tuples("attr", [&](size_t i, const std::vector<std::string_view>& parts) {
-			uint64_t words[3] {};
-			int64_t  dst[5] {0, 0, -1, 0, 0};
-			v.ok = parts.size() <= 8;
-			for (size_t j = 0; v.ok && j < parts.size(); j++) {
-				v.ok = j < 3 ? ParseNumber(parts[j], words[j], j == 1 ? 10 : 16)
-				             : ParseSigned(parts[j], dst[j - 3]);
-			}
-			resources[i].fields[0] = 0;
-			resources[i].fields[1] = static_cast<uint32_t>(words[0]);
-			resources[i].fields[2] = static_cast<uint32_t>(words[1]);
-			resources[i].fields[3] = static_cast<uint32_t>(words[2]);
-			resources_dst[i]       = {.register_start = static_cast<int>(dst[0]),
-			                          .registers_num  = static_cast<int>(dst[1]),
-			                          .attr_id        = static_cast<int>(dst[2]),
-			                          .fetch_index    = static_cast<uint32_t>(dst[3]),
-			                          .buffer_index   = static_cast<int>(dst[4])};
-		});
-		buffers_num   = tuples("vbuf", [&](size_t i, const std::vector<std::string_view>& parts) {
-			uint64_t values[3] {};
-			v.ok = parts.size() <= 3;
-			for (size_t j = 0; v.ok && j < parts.size(); j++) {
-				v.ok = ParseNumber(parts[j], values[j]);
-			}
-			buffers[i] = {.stride      = static_cast<uint32_t>(values[0]),
-			              .num_records = static_cast<uint32_t>(values[1]),
-			              .fetch_index = static_cast<uint32_t>(values[2])};
-		});
-	}
 }
 
 template <class V>
@@ -836,7 +778,7 @@ bool ReadModule(std::span<const std::string_view> tokens, ManifestModule& module
 	r.Flag("rb", module.runtime_buffers);
 	r.Flag("rs", module.runtime_samplers);
 	r.Flag("gg", module.generic_graphics);
-	if (module.generic_graphics && (module.runtime_buffers || module.runtime_samplers ||
+	if (module.generic_graphics && (module.runtime_buffers || (module.runtime_samplers && stage != ShaderType::Pixel) ||
 	    (stage != ShaderType::Vertex && stage != ShaderType::Pixel && stage != ShaderType::Mesh))) return false;
 	if (auto* vertex = std::get_if<ShaderVertexInputInfo>(&module.input)) {
 		VisitVertexInput(r, *vertex, *vertex);
@@ -889,10 +831,10 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	    pipeline.key.vertex_input;
 #if defined(ANYPS5_KYTY)
 	[[maybe_unused]] const auto& [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-	                              s16, s17, s18, s19, s20] = pipeline.key.static_params;
+	                              s16, s17, s18, s19, s20, s21, s22] = pipeline.key.static_params;
 #else
 	[[maybe_unused]] const auto& [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-	                              s16, s17, s18, s19] = pipeline.key.static_params;
+	                              s16, s17, s18, s19, s20, s21] = pipeline.key.static_params;
 #endif
 	std::string text                                  = "P";
 	TextWriter  w(text);
@@ -910,6 +852,8 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	}
 	bool plain = pipeline.plain_pixel;
 	w.Flag("plain", plain);
+	bool pre_rasterization_library = pipeline.pre_rasterization_library;
+	w.Flag("prlib", pre_rasterization_library);
 	const auto& rendering = pipeline.key.rendering;
 	uint32_t    count     = rendering.color_count;
 	w.Dec("cc", count, 0u);
@@ -965,28 +909,13 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	if (s.topology != PipelineStaticParameters {}.topology) w.Value("topo", VkName(s.topology));
 	uint32_t control_points = s.patch_control_points;
 	uint32_t samples        = s.samples;
+	uint32_t mesh_layer_base  = s.mesh_layer_base;
+	uint32_t mesh_layer_count = s.mesh_layer_count;
 	w.Dec("pcp", control_points, 0u);
 	w.Dec("ms", samples, 1u);
+	w.Dec("mlb", mesh_layer_base, 0u);
+	w.Dec("mlc", mesh_layer_count, 0u);
 	if (s.polygon_mode != vk::PolygonMode::eFill) w.Value("poly", VkName(s.polygon_mode));
-	const auto& input = pipeline.key.vertex_input;
-	if (input.binding_count > 0) {
-		std::string bindings;
-		for (uint32_t i = 0; i < input.binding_count; i++) {
-			bindings +=
-			    fmt::format("{}{}.{}", i == 0 ? "" : ",", uint32_t {input.bindings[i].stride},
-			                uint32_t {input.bindings[i].instance});
-		}
-		w.Value("vb", bindings);
-	}
-	if (input.attribute_count > 0) {
-		std::string attributes;
-		for (uint32_t i = 0; i < input.attribute_count; i++) {
-			attributes +=
-			    fmt::format("{}{}.{}", i == 0 ? "" : ",", uint32_t {input.attributes[i].offset},
-			                uint32_t {input.attributes[i].binding});
-		}
-		w.Value("va", attributes);
-	}
 	return text;
 }
 
@@ -1017,6 +946,7 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 		                           .recorded   = true};
 	}
 	r.Flag("plain", pipeline.plain_pixel);
+	r.Flag("prlib", pipeline.pre_rasterization_library);
 	auto&    rendering = pipeline.key.rendering;
 	uint32_t count     = 0;
 	r.Dec("cc", count, 0u);
@@ -1068,7 +998,11 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 	r.Flag("neg", flag);
 	s.negative_one_to_one = flag;
 	r.Flag("noclip", flag, true);
+#if defined(ANYPS5_KYTY)
+	s.depth_clip_enable = flag || DynamicDepthClip();
+#else
 	s.depth_clip_enable = flag;
+#endif
 	r.Flag("restart", flag);
 	s.primitive_restart_enable = flag;
 	r.Flag("sshade", flag);
@@ -1086,40 +1020,23 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 		r.ok       = r.ok && ParseVk(*text, topology);
 		s.topology = topology;
 	}
-	uint32_t control_points = 0;
-	uint32_t samples        = 1;
+	uint32_t control_points   = 0;
+	uint32_t samples          = 1;
+	uint32_t mesh_layer_base  = 0;
+	uint32_t mesh_layer_count = 0;
 	r.Dec("pcp", control_points, 0u);
 	r.Dec("ms", samples, 1u);
+	r.Dec("mlb", mesh_layer_base, 0u);
+	r.Dec("mlc", mesh_layer_count, 0u);
 	s.patch_control_points = control_points;
 	s.samples              = samples;
+	s.mesh_layer_base      = mesh_layer_base;
+	s.mesh_layer_count     = mesh_layer_count;
 	if (const auto text = r.Find("poly")) {
 		vk::PolygonMode mode {};
 		r.ok           = r.ok && ParseVk(*text, mode);
 		s.polygon_mode = mode;
 	}
-	auto&      input = pipeline.key.vertex_input;
-	const auto pairs = [&](std::string_view key, auto&& store) -> uint8_t {
-		const auto text = r.Find(key);
-		if (!text) return 0;
-		const auto items = Split(*text, ',');
-		r.ok             = r.ok && items.size() <= ShaderVertexInputInfo::RES_MAX;
-		for (size_t i = 0; r.ok && i < items.size(); i++) {
-			const auto parts = Split(items[i], '.');
-			uint64_t   values[2] {};
-			r.ok = parts.size() == 2 && ParseNumber(parts[0], values[0]) &&
-			       ParseNumber(parts[1], values[1]);
-			store(i, values);
-		}
-		return static_cast<uint8_t>(items.size());
-	};
-	input.binding_count   = pairs("vb", [&](size_t i, const uint64_t* values) {
-		input.bindings[i] = {.stride   = static_cast<uint32_t>(values[0]),
-		                     .instance = static_cast<uint8_t>(values[1])};
-	});
-	input.attribute_count = pairs("va", [&](size_t i, const uint64_t* values) {
-		input.attributes[i] = {.offset  = static_cast<uint32_t>(values[0]),
-		                       .binding = static_cast<uint8_t>(values[1])};
-	});
 	return r.ok;
 }
 
@@ -1177,6 +1094,10 @@ std::string PipelineLinkError(const ManifestPipeline&         pipeline,
 		                   merged != 0 ? "split" : "merged");
 	}
 #endif
+	if ((s.mesh_layer_base != 0u || s.mesh_layer_count != 0u) && (!mesh || s.mesh_layer_count == 0u)) {
+		return fmt::format("mesh layer window {}+{} on a {} pipeline", s.mesh_layer_base,
+		                   s.mesh_layer_count, StageName(stages[0]));
+	}
 	return {};
 }
 
@@ -1244,14 +1165,22 @@ void NormalizeManifestInput(ManifestModule& module) {
 			vertex->mesh.host_subgroup_size = 0;
 		}
 		std::ranges::fill(vertex->clip_space.half_extent, 0.0f);
+		if (module.stage == ShaderType::Vertex) vertex->indirect_draw = false;
 		vertex->stage = {};
 	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&module.input)) {
+		pixel->parameter_mode = ShaderPixelParameterKeyMode(*pixel);
+		for (uint32_t index = 0; index < pixel->target_export_mapping.size(); index++) {
+			if (ShaderPixelExportMappingIsData(*pixel, index)) pixel->target_export_mapping[index] = {};
+		}
 		pixel->stage = {};
 	} else {
-		auto& compute              = std::get<ShaderComputeInputInfo>(module.input);
-		compute.host_subgroup_size = 0;
-		compute.async_compute      = false;
-		compute.lds_storage        = false;
+		auto& compute                      = std::get<ShaderComputeInputInfo>(module.input);
+		compute.host_subgroup_size         = 0;
+		compute.async_compute              = false;
+		compute.lds_storage                = false;
+		compute.dispatch_thread_dimensions = false;
+		compute.dispatch_indirect_threads  = false;
+		module.push_data_cursor            = 0;
 		std::ranges::fill(compute.dispatch_threads_num, 0u);
 		std::ranges::fill(compute.workgroup_counts, 0u);
 		compute.indirect_args_address = 0;
@@ -1306,6 +1235,7 @@ uint64_t ManifestPipelineIdentity(const ManifestPipeline& pipeline) {
 	auto   plain  = pipeline.plain_pixel;
 	IoAll(writer, stages, plain);
 	writer.Raw(&key, sizeof(key));
+	if (pipeline.pre_rasterization_library) writer.Raw("prlib", 5);
 	return XXH3_64bits(writer.bytes.data(), writer.bytes.size());
 }
 
@@ -1501,22 +1431,24 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeInputInfo&             base_input,
                                                             const ShaderRecompiler::IR::Program&      program,
                                                             const ShaderRecompiler::IR::ResourcePlan& plan,
-                                                            std::span<const ManifestModule>           signatures) {
+                                                            std::span<const ManifestModule>           recorded) {
 	std::vector<ComputeRecipeVariant> variants;
 	const auto add_variant = [&](const ShaderComputeInputInfo& input,
-	                             ShaderRecompiler::IR::ResourceSpecialization shape) {
+	                             ShaderRecompiler::IR::ResourceSpecialization shape, bool selections = false) {
+		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, shape);
+		ShaderRecompiler::IR::ReadStridesAtRunTime(plan, shape);
+		if (selections) ShaderRecompiler::IR::AddComputeSelectionForms(plan, shape);
+		ShaderRecompiler::IR::PadComputeSelections(plan, shape);
 		const bool duplicate = std::ranges::any_of(variants, [&](const ComputeRecipeVariant& existing) {
-			return existing.input.dispatch_thread_dimensions == input.dispatch_thread_dimensions &&
-			       existing.input.dispatch_indirect_threads == input.dispatch_indirect_threads &&
-			       existing.specialization == shape;
+			return existing.specialization == shape;
 		});
 		if (!duplicate) {
 			variants.push_back({.input = input, .specialization = std::move(shape)});
 		}
 	};
-	const auto roots_fit = [&](const auto& slots, const auto& resources, uint32_t none) {
+	const auto roots_fit = [&](const auto& slots, const auto& resources, uint32_t none, auto fixed) {
 		for (size_t i = 0; i < resources.size(); ++i) {
-			if (slots[i].indirect_root == none) continue;
+			if (slots[i].indirect_root == none || fixed(static_cast<uint32_t>(i))) continue;
 			const auto source = resources[i].source;
 			if (slots[i].indirect_root != i || source >= plan.descriptor_sources.size() ||
 			    !plan.descriptor_sources[source].indirect_descriptor) {
@@ -1525,92 +1457,200 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		}
 		return true;
 	};
-	for (const auto& sample: signatures) {
+	for (const auto& sample: recorded) {
 		const auto* sample_input = std::get_if<ShaderComputeInputInfo>(&sample.input);
 		if (sample.stage != ShaderType::Compute || sample_input == nullptr ||
 		    !ShaderRecompiler::IR::ResourceSpecializationFits(program, sample.specialization)) {
 			continue;
 		}
 		auto shape = sample.specialization;
-		if (!roots_fit(shape.images, plan.info.images, ShaderRecompiler::IR::ImageResource::NoIndirectImage) ||
-		    !roots_fit(shape.samplers, plan.info.samplers, ShaderRecompiler::IR::SamplerResource::NoIndirectSampler) ||
-		    !roots_fit(shape.buffers, plan.info.buffers, ShaderRecompiler::IR::BufferResource::NoIndirectBuffer)) {
+		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, shape);
+		const auto data        = ShaderRecompiler::IR::ComputeDataImages(plan, shape);
+		const auto fixed_image = [&](uint32_t root) { return root < data.size() && data[root] != 0u; };
+		const auto none = [](uint32_t) { return false; };
+		if (!roots_fit(shape.images, plan.info.images, ShaderRecompiler::IR::ImageResource::NoIndirectImage, fixed_image) ||
+		    !roots_fit(shape.samplers, plan.info.samplers, ShaderRecompiler::IR::SamplerResource::NoIndirectSampler, none) ||
+		    !roots_fit(shape.buffers, plan.info.buffers, ShaderRecompiler::IR::BufferResource::NoIndirectBuffer, none)) {
 			continue;
 		}
-		ShaderRecompiler::IR::ReadStridesAtRunTime(plan, shape);
-		auto input                       = base_input;
-		input.dispatch_thread_dimensions = sample_input->dispatch_thread_dimensions;
-		input.dispatch_indirect_threads  = sample_input->dispatch_indirect_threads;
-		input.async_compute              = false;
-		add_variant(input, std::move(shape));
+		auto input          = base_input;
+		input.async_compute = false;
+		add_variant(input, shape);
 	}
 	if (!variants.empty()) {
 		return variants;
 	}
-	ShaderRecompiler::IR::ResourceSpecialization base;
-	base.buffers.resize(plan.info.buffers.size());
-	const bool has_formatted = std::ranges::any_of(plan.info.buffers, [](const auto& buffer) { return buffer.formatted; });
-	ShaderRecompiler::IR::ReadStridesAtRunTime(plan, base);
-	base.samplers.resize(plan.info.samplers.size());
-	base.images.resize(plan.info.images.size());
-	using Format    = Prospero::BufferFormat;
 	using Numeric   = Prospero::TextureNumericClass;
 	using Dimension = ShaderRecompiler::Decoder::ImageDimension;
-	const auto mixed_output = [&]() -> std::optional<uint32_t> {
-		std::vector<uint32_t> outputs;
-		for (const auto& image: plan.info.images) {
-			if (image.source >= plan.descriptor_sources.size()) return std::nullopt;
-			const auto& source = plan.descriptor_sources[image.source];
-			if (source.indirect_descriptor) return std::nullopt;
-			if (image.resource_class != ShaderRecompiler::IR::ImageResourceClass::Storage) continue;
-			if (!image.written || image.read || image.atomic || source.dword_count <= 1u ||
-			    source.dwords[1].Resolve().IsImmediate()) return std::nullopt;
-			if (std::ranges::find(outputs, image.source) == outputs.end()) outputs.push_back(image.source);
-			if (outputs.size() > 2) return std::nullopt;
-		}
-		if (outputs.size() != 2 || std::ranges::any_of(plan.info.images, [&](const auto& image) {
-			    return image.resource_class != ShaderRecompiler::IR::ImageResourceClass::Storage &&
-			           std::ranges::find(outputs, image.source) != outputs.end();
-		    })) return std::nullopt;
-		return outputs.front();
-	}();
-	const auto add_image_variant = [&](Numeric storage, Numeric sampled, bool mixed = false) {
-		for (size_t i = 0; i < base.images.size(); ++i) {
-			const auto& resource = plan.info.images[i];
-			auto&       view     = base.images[i];
-			view.dimension = resource.dimension == Dimension::Unknown ? Dimension::Dim2D : resource.dimension;
-			const bool storage_view = resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
-			const auto storage_class = mixed && mixed_output == resource.source
-			                               ? (storage == Numeric::Float ? Numeric::Uint : Numeric::Float) : storage;
-			view.numeric_class = resource.atomic ? Numeric::Uint : storage_view ? storage_class : sampled;
-			view.cube = resource.cube;
-		}
-		auto input          = base_input;
-		input.async_compute = false;
-		add_variant(input, base);
-	};
-	const std::array<Format, 2> formatted_formats {Format::k32Float, Format::k32UInt};
-	const std::span<const Format> formats = has_formatted ? std::span<const Format>(formatted_formats)
-	                                                      : std::span<const Format>(formatted_formats).first(1);
-	for (const auto format: formats) {
-		if (has_formatted) {
-			for (size_t i = 0; i < base.buffers.size(); ++i) {
-				if (plan.info.buffers[i].formatted) base.buffers[i].descriptor_format = format;
-			}
-		}
-		for (const auto storage: {Numeric::Float, Numeric::Uint, Numeric::Sint}) {
-			for (const auto sampled: {Numeric::Float, Numeric::Uint, Numeric::Sint}) {
-				add_image_variant(storage, sampled);
-			}
-		}
-		if (mixed_output) {
-			for (const auto sampled: {Numeric::Float, Numeric::Uint, Numeric::Sint}) {
-				add_image_variant(Numeric::Float, sampled, true);
-				add_image_variant(Numeric::Uint, sampled, true);
-			}
-		}
+	ShaderRecompiler::IR::ResourceSpecialization base;
+	base.buffers.resize(plan.info.buffers.size());
+	for (size_t i = 0; i < base.buffers.size(); ++i) {
+		if (plan.info.buffers[i].formatted) base.buffers[i].descriptor_format = Prospero::BufferFormat::k32Float;
 	}
+	base.samplers.resize(plan.info.samplers.size());
+	base.images.resize(plan.info.images.size());
+	for (size_t i = 0; i < base.images.size(); ++i) {
+		const auto& resource = plan.info.images[i];
+		auto&       view     = base.images[i];
+		view.dimension       = resource.dimension == Dimension::Unknown ? Dimension::Dim2D : resource.dimension;
+		view.numeric_class   = resource.atomic ? Numeric::Uint : Numeric::Float;
+		view.cube            = resource.cube;
+	}
+	auto input          = base_input;
+	input.async_compute = false;
+	add_variant(input, base);
+	add_variant(input, std::move(base), true);
 	return variants;
+}
+
+bool ManifestHasGenericForm(const ManifestModule& module) {
+	const auto stage = module.stage;
+	return !module.generic_graphics &&
+	       (stage == ShaderType::Vertex || stage == ShaderType::Pixel || stage == ShaderType::Mesh);
+}
+
+bool ManifestServedByGenericForm(const ManifestModule& module) {
+	return ManifestHasGenericForm(module) && !module.runtime_samplers && !module.runtime_buffers;
+}
+
+ManifestModule ManifestGenericForm(const ManifestModule& module) {
+	return {.stage            = module.stage,
+	        .code_hash        = module.code_hash,
+	        .back_hash        = module.back_hash,
+	        .user_data_count  = module.user_data_count,
+	        .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage),
+	        .generic_graphics = true,
+	        .input            = module.input};
+}
+
+void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
+                         std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
+                         PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
+                         std::vector<uint32_t>* exact_map, std::vector<uint32_t>* generic_map) {
+	const auto static_key = [](const ManifestModule& module) {
+		std::vector<uint32_t> key;
+		std::visit([&](const auto& input) { BuildStageStaticKey(input, key); }, module.input);
+		return key;
+	};
+	const auto merge_float_modes = [](ManifestFloatModes& known, const ManifestFloatModes& seen) {
+		bool mixed = false;
+		for (size_t i = 0; i < known.size(); i++) {
+			if (!seen[i].recorded) continue;
+			if (!known[i].recorded) {
+				known[i] = seen[i];
+			} else if (known[i] != seen[i]) {
+				mixed = true;
+			}
+		}
+		return mixed;
+	};
+	const auto add_module = [&](ManifestModule&& module) {
+		const auto [found, inserted] =
+		    module_index.try_emplace(ManifestModuleIdentity(module, static_key(module)), static_cast<uint32_t>(all.modules.size()));
+		if (inserted) all.modules.push_back(std::move(module));
+		return found->second;
+	};
+	const auto add_pipeline = [&](const ManifestPipeline& pipeline) {
+		const auto [found, inserted] =
+		    pipeline_index.try_emplace(ManifestPipelineIdentity(pipeline), static_cast<uint32_t>(all.pipelines.size()));
+		if (inserted) {
+			all.pipelines.push_back(pipeline);
+		} else if (merge_float_modes(all.pipelines[found->second].float_modes, pipeline.float_modes)) {
+			mixed_float_modes.insert(found->second);
+		}
+	};
+	std::vector<uint32_t> indices(loaded.modules.size());
+	std::vector<uint32_t> generic_indices(loaded.modules.size(), ManifestPipeline::NoStage);
+	for (size_t i = 0; i < loaded.modules.size(); i++) {
+		auto& module = loaded.modules[i];
+		if (host_input) host_input(module);
+		if (generic_forms && ManifestHasGenericForm(module)) {
+			generic_indices[i] = add_module(ManifestGenericForm(module));
+		}
+		const bool generic = module.generic_graphics;
+		indices[i]         = add_module(std::move(module));
+		if (generic) generic_indices[i] = indices[i];
+	}
+	static_assert(ManifestNoStage == ManifestPipeline::NoStage);
+	for (auto& pipeline: loaded.pipelines) {
+		const auto projections = GenericStageProjections(pipeline.stages, indices, generic_indices);
+		for (auto& stage: pipeline.stages) {
+			if (stage != ManifestPipeline::NoStage) stage = indices[stage];
+		}
+		for (const auto& stages: projections) {
+			auto candidate        = pipeline;
+			candidate.stages      = stages;
+			candidate.from_assets = false;
+			add_pipeline(candidate);
+		}
+		add_pipeline(pipeline);
+	}
+	if (exact_map != nullptr) *exact_map = std::move(indices);
+	if (generic_map != nullptr) *generic_map = std::move(generic_indices);
+}
+
+std::optional<ShaderRecompiler::ShaderSource> PrepareManifestShader(
+    const ManifestModule& record, std::span<const uint32_t> code,
+    const ShaderRecompiler::CompileOptions& options, std::string& refusal) {
+	auto source = ShaderRecompiler::PrepareShaderSource(code, options);
+	if (source.unsupported_call_pc != UINT32_MAX) {
+		refusal = fmt::format("unsupported_call_pc_{:x}", source.unsupported_call_pc);
+	} else if (source.calls.empty() != record.function_code.empty()) {
+		refusal = source.calls.empty() ? "function_code_without_calls" : fmt::format("calls_{}", source.calls.size());
+	} else if (!source.calls.empty() && !ShaderRecompiler::LinkShaderSource(source, record.function_code)) {
+		refusal = "function_code_does_not_fit";
+	} else {
+		return source;
+	}
+	return {};
+}
+
+static void NormalizeManifestRecipe(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
+                                    ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	if (record.stage != ShaderType::Compute || record.generic_graphics) return;
+	if (record.function_code.empty())
+		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, specialization);
+	else {
+		ShaderRecompiler::IR::ReadComputeMipCountsAtRunTime(plan, specialization);
+		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
+	}
+	ShaderRecompiler::IR::PadComputeSelections(plan, specialization);
+}
+
+bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
+                                   const ShaderRecompiler::IR::ResourcePlan& plan,
+                                   ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                   std::string& refusal) {
+	if (record.generic_graphics) {
+		const char* shape_refusal = "shape";
+		if (ShaderRecompiler::IR::GenericGraphicsShape(plan, specialization, &shape_refusal)) return true;
+		refusal = shape_refusal;
+	} else {
+		if (ShaderRecompiler::IR::ResourceSpecializationFits(program, specialization)) {
+			NormalizeManifestRecipe(record, plan, specialization);
+			return true;
+		}
+		refusal = "specialization_does_not_fit";
+	}
+	return false;
+}
+
+void FinishManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
+                                  bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                  ShaderRecompiler::IR::ResourceSpecialization* addressed) {
+	if (runtime_stride) ShaderRecompiler::IR::ReadStridesAtRunTime(plan, specialization);
+	if (addressed != nullptr) *addressed = specialization;
+#if defined(ANYPS5_KYTY)
+	if (record.stage == ShaderType::Compute && !record.generic_graphics)
+		ShaderRecompiler::IR::ShareNullBufferVariants(plan, specialization, runtime_stride);
+#endif
+}
+
+void NormalizeManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
+                                     bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                     ShaderRecompiler::IR::ResourceSpecialization* addressed) {
+	NormalizeManifestRecipe(record, plan, specialization);
+	FinishManifestSpecialization(record, plan, runtime_stride, specialization, addressed);
 }
 
 }

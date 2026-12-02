@@ -72,6 +72,7 @@ enum class Counter : uint8_t {
 	Skipped,
 	Fallbacks,
 	NullImages,
+	UnboundDraws,
 	Compiles,
 	CompileUs,
 	CompileWords,
@@ -133,18 +134,30 @@ enum class Counter : uint8_t {
 	LabelsReleased,
 	LabelsReleasedData,
 	LabelsReleasedClock,
+	ComputeCompileDefects,
+	GraphicsCompileDefects,
 	HostImportQueries,
 	HostImportRequestedBytes,
 	HostImportFallbacks,
 	HostImportFallbackBytes,
+	Translations,
+	TranslateUs,
 	Count
 };
 
 enum class Gauge : uint8_t { VramUsageMib, VramBudgetMib, MirrorResidentMib, Pipelines, Count };
 
-enum class EventKind : uint8_t { Stall, Skip, Fallback, NullImage, Count };
+enum class EventKind : uint8_t { Stall, Skip, Fallback, NullImage, Defect, Count };
 
 enum class OpKind : uint8_t { None, Draw, Dispatch, Callback, Count };
+
+using FailureSink = void (*)(uint8_t kind, uint8_t cause, int32_t format, int32_t view_format) noexcept;
+void SetFailureSink(FailureSink sink) noexcept;
+void RecordFailure(uint8_t kind, uint8_t cause, int32_t format = 0, int32_t view_format = 0) noexcept;
+[[nodiscard]] bool FailureRecording() noexcept;
+void Failure(EventKind kind, OpKind op, uint64_t shader, std::string_view cause,
+             std::string_view format = {}) noexcept;
+uint64_t FailureSerial() noexcept;
 
 enum class ThreadKind : uint8_t { Other, Guest, Execute, Resolve, Record, SubmitAhead, Mirror, Compile, Count };
 

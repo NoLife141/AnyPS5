@@ -41,6 +41,17 @@ bool UserDataDwordIndex(const EmitterState& state, IR::ScalarReg reg, uint32_t& 
 }
 
 uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t component) {
+	if (kind == IR::StageInputKind::PackedAncillary) {
+		const auto primitive = EmitPushDataLoad(state, ConstantU32(state, IR::PushData::AncillaryDrawDword));
+		const auto sample = EmitBinaryU32(state, spv::OpShiftLeftLogical,
+		                                  EmitBuiltinU32(state, IR::StageInputKind::SampleId, 0),
+		                                  ConstantU32(state, 8));
+		const auto layer = EmitBinaryU32(state, spv::OpShiftLeftLogical,
+		                                 EmitBuiltinU32(state, IR::StageInputKind::Layer, 0),
+		                                 ConstantU32(state, 16));
+		return EmitBinaryU32(state, spv::OpBitwiseOr, primitive,
+		                     EmitBinaryU32(state, spv::OpBitwiseOr, sample, layer));
+	}
 	if (kind == IR::StageInputKind::LocalInvocationIndex) {
 		return EmitLocalInvocationIndex(state);
 	}
@@ -87,6 +98,10 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 		const auto bits  = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpLoad, TypeI32(state), value, variable);
 		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
+		if (kind == IR::StageInputKind::Layer) {
+			const auto base = state.builder.SpecConstant(TypeU32(state), MeshLayerBaseSpecId, 0u);
+			return EmitAddU32(state, bits, base);
+		}
 		return bits;
 	}
 	if (kind == IR::StageInputKind::FragCoord || kind == IR::StageInputKind::TessCoord) {
@@ -195,6 +210,35 @@ uint32_t LoadVertexParameter(EmitterState& state, const InputBinding& input, uin
 	return value;
 }
 
+uint32_t LoadProvokingParameter(EmitterState& state, const InputBinding& input, uint32_t chan) {
+	const auto last = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                         Binary(state, spv::OpBitwiseAnd, TypeU32(state), EmitDrawWord(state, ShaderDrawWords::Flags),
+	                                ConstantU32(state, ShaderDrawWords::LastVertex)),
+	                         ConstantU32(state, 0));
+	return Select(state, TypeF32(state), last, LoadVertexParameter(state, input, 2, chan),
+	              LoadVertexParameter(state, input, 0, chan));
+}
+
+uint32_t MapExportComponents(EmitterState& state, uint32_t value, uint32_t vector_type, uint32_t export_index) {
+	const auto component_type = vector_type == TypeF32Vector(state, 4)   ? TypeF32(state)
+	                            : vector_type == TypeI32Vector(state, 4) ? TypeI32(state)
+	                                                                     : TypeU32(state);
+	const auto word  = EmitDrawWord(state, ShaderDrawWords::MappingWord(export_index));
+	const auto shift = ShaderDrawWords::MappingShift(export_index);
+	uint32_t   components[4] {};
+	for (uint32_t component = 0; component < 4u; component++) {
+		const auto select = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), select, word,
+		                          ConstantU32(state, shift + component * 2u), ConstantU32(state, 2));
+		components[component] = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpVectorExtractDynamic, component_type, components[component], value, select);
+	}
+	const auto mapped = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, vector_type, mapped, components[0], components[1],
+	                          components[2], components[3]);
+	return mapped;
+}
+
 uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint32_t attr,
                             uint32_t chan, std::optional<uint32_t> half) {
 	const auto select = [&](uint32_t value) {
@@ -219,9 +263,7 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 		return select(component);
 	}
 	if (PixelParameterIsFlat(state, attr)) {
-		const auto vertex =
-		    state.input_info.pixel->parameter_mode == ShaderPixelParameterMode::LastVertex ? 2u : 0u;
-		return select(LoadVertexParameter(state, input, vertex, chan));
+		return select(LoadProvokingParameter(state, input, chan));
 	}
 	const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
 	                                  ? IR::StageInputKind::BaryCoordNoPerspective
@@ -270,12 +312,9 @@ uint32_t EmitInterpolationParameter(ValueEmitContext& ctx, uint32_t attr, uint32
 	if (!input->per_vertex) {
 		return EmitAttribute(ctx.state, attr, chan);
 	}
-	uint32_t selected_vertex = (mode + 1u) % 3u;
-	if (mode == 2u && PixelParameterIsFlat(state, attr)) {
-		selected_vertex =
-		    state.input_info.pixel->parameter_mode == ShaderPixelParameterMode::LastVertex ? 2u : 0u;
-	}
-	uint32_t value = LoadVertexParameter(state, *input, selected_vertex, chan);
+	uint32_t value = mode == 2u && PixelParameterIsFlat(state, attr)
+	                     ? LoadProvokingParameter(state, *input, chan)
+	                     : LoadVertexParameter(state, *input, (mode + 1u) % 3u, chan);
 	if (!PixelParameterIsCustom(state, attr) && mode < 2u) {
 		const auto delta = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpFSub, TypeF32(state), delta, value,
@@ -426,10 +465,11 @@ void EmitAuxPositionExport(ValueEmitContext& ctx, uint32_t data, const IR::Expor
 				const auto layer = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), layer, raw,
 				                          ConstantU32(state, 0x7ffu));
-				const auto pointer = state.program.stage == ShaderType::Mesh
-				                         ? MeshOutputPointer(state, IR::StageOutputKind::Layer)
-				                         : state.layer_variable;
-				state.builder.AddFunction(spv::OpStore, pointer, layer);
+				if (state.program.stage == ShaderType::Mesh) {
+					EmitMeshLayerStore(state, layer);
+				} else {
+					state.builder.AddFunction(spv::OpStore, state.layer_variable, layer);
+				}
 			}
 			if (output.viewport) {
 				const auto viewport = state.builder.AllocateId();
@@ -618,7 +658,9 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 #if defined(ANYPS5_KYTY)
 			const auto unmapped = value;
 #endif
-			if (!mapping.IsIdentity()) {
+			if (ShaderPixelExportMappingIsData(*state.input_info.pixel, exp.index)) {
+				value = MapExportComponents(state, value, vector_type, exp.index);
+			} else if (!mapping.IsIdentity()) {
 				const auto mapped = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpVectorShuffle, vector_type, mapped, value, value,
 				                          mapping.Map(0), mapping.Map(1), mapping.Map(2),
@@ -776,6 +818,19 @@ uint32_t EmitMeshDrawParameter(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return value;
 }
 
+uint32_t EmitDrawWord(EmitterState& state, uint32_t word) {
+	if (word >= state.program.bindings.draw_word_count) return ConstantU32(state, 0);
+	return EmitShaderDataDwordLoad(state, state.program.bindings.DrawWordDword() + word);
+}
+
+uint32_t EmitGetDrawWord(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (!inst.Arg(0).IsImmediate() || inst.Arg(0).U32() >= ShaderDrawWords::Max ||
+	    inst.Arg(0).U32() >= ctx.state.program.bindings.draw_word_count) {
+		ctx.Fail(inst, "invalid draw word");
+	}
+	return EmitDrawWord(ctx.state, inst.Arg(0).U32());
+}
+
 uint32_t EmitGetUserData(EmitterState& state, IR::ScalarReg reg) {
 
 	uint32_t dword = 0;
@@ -791,11 +846,30 @@ uint32_t EmitGetBuiltin(ValueEmitContext& ctx, IR::Value kind, IR::Value index) 
 }
 
 uint32_t EmitGetDispatchThreadExtent(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto start = ctx.state.program.bindings.dispatch_thread_dword;
+	auto&      state = ctx.state;
+	const auto start = state.program.bindings.dispatch_thread_dword;
 	if (start == IR::PushData::NoStart || !inst.Arg(0).IsImmediate() || inst.Arg(0).U32() >= 3u) {
 		ctx.Fail(inst, "invalid dispatch thread extent");
 	}
-	return EmitShaderDataDwordLoad(ctx.state, start + inst.Arg(0).U32());
+	const auto axis     = inst.Arg(0).U32();
+	const auto u32      = TypeU32(state);
+	const auto marker   = EmitShaderDataDwordLoad(state, start);
+	const auto word     = axis == 0u ? marker : EmitShaderDataDwordLoad(state, start + axis);
+	const auto indirect = Binary(state, spv::OpIEqual, TypeBool(state), marker,
+	                             ConstantU32(state, IR::DispatchExtentAddressMarker));
+	return EmitValueIfElse(
+	    state, indirect, u32,
+	    [&] {
+		    const auto base    = PackU64(state, EmitShaderDataDwordLoad(state, start + IR::DispatchExtentAddressDword),
+		                                 EmitShaderDataDwordLoad(state, start + IR::DispatchExtentAddressDword + 1u));
+		    const auto address = Binary(state, spv::OpIAdd, TypeU64(state), base, ConstantU64(state, axis * 4u));
+		    const auto value   = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpLoad, u32, value,
+		                              Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address),
+		                              spv::MemoryAccessAlignedMask, 4u);
+		    return value;
+	    },
+	    [&] { return Unary(state, spv::OpNot, u32, word); });
 }
 
 uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
@@ -876,17 +950,53 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state     = ctx.state;
 	const auto stage_bit = 1u << static_cast<uint32_t>(state.program.stage);
 	const bool has_ballot = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_ballot;
-	if (has_ballot && ctx.other_half == nullptr && !QuadLanes(state) && state.profile.subgroup_arithmetic &&
+	if (has_ballot && !QuadLanes(state) && state.profile.subgroup_arithmetic &&
 	    state.program.stage != ShaderType::Pixel) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformArithmetic);
-		const auto first   = ctx.FirstLane(ctx.Ballot(inst.Arg(1)));
 		const auto u32     = TypeU32(state);
+		if (state.profile.subgroup_extended_types && state.split_hints == nullptr) {
+			state.builder.RequireCapability(spv::CapabilityInt64);
+			const auto u64       = TypeU64(state);
+			const auto candidate = [&](uint32_t active, uint32_t lane, uint32_t value) {
+				const auto rank = Select(state, u32, active, lane,
+				                         EmitBinaryU32(state, spv::OpIAdd, lane, ConstantU32(state, 128)));
+				return PackU64(state, value, rank);
+			};
+			const auto invocation = EmitSubgroupLocalInvocationId(state);
+			auto       key        = 0u;
+			if (ctx.other_half == nullptr) {
+				key = candidate(ctx.Def(inst.Arg(1)), invocation, ctx.Arg(inst, 0));
+			} else {
+				const auto low_lane  = Binary(state, spv::OpBitwiseAnd, u32, invocation, ConstantU32(state, 31));
+				const auto low_flag  = ctx.half == 0 ? ctx.Def(inst.Arg(1)) : ctx.other_half->Def(inst.Arg(1));
+				const auto high_flag = ctx.half == 1 ? ctx.Def(inst.Arg(1)) : ctx.other_half->Def(inst.Arg(1));
+				const auto low       = candidate(low_flag, low_lane, ctx.HalfArg(inst, 0, 0));
+				const auto high      = candidate(high_flag, EmitBinaryU32(state, spv::OpIAdd, low_lane, ConstantU32(state, 32)),
+				                                 ctx.HalfArg(inst, 0, 1));
+				key = Select(state, u64, Binary(state, spv::OpULessThan, TypeBool(state), low, high), low, high);
+			}
+			const auto least = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformUMin, u64, least, ConstantU32(state, spv::ScopeSubgroup),
+			                          spv::GroupOperationReduce, key);
+			return Unary(state, spv::OpUConvert, u32, least);
+		}
+		const auto first   = ctx.FirstLane(ctx.Ballot(inst.Arg(1)));
+		auto       lane    = first;
+		auto       value   = ctx.Arg(inst, 0);
+		auto       invocation = EmitSubgroupLocalInvocationId(state);
+		if (ctx.other_half != nullptr) {
+			lane       = Binary(state, spv::OpBitwiseAnd, u32, first, ConstantU32(state, 31));
+			invocation = Binary(state, spv::OpBitwiseAnd, u32, invocation, ConstantU32(state, 31));
+			value      = Select(state, u32,
+			                    Binary(state, spv::OpINotEqual, TypeBool(state),
+			                           Binary(state, spv::OpBitwiseAnd, u32, first, ConstantU32(state, 32)),
+			                           ConstantU32(state, 0)),
+			                    ctx.HalfArg(inst, 0, 1), ctx.HalfArg(inst, 0, 0));
+		}
 		const auto is_first = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), is_first,
-		                          EmitSubgroupLocalInvocationId(state), first);
+		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), is_first, invocation, lane);
 		const auto part = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpSelect, u32, part, is_first, ctx.Arg(inst, 0),
-		                          ConstantU32(state, 0));
+		state.builder.AddFunction(spv::OpSelect, u32, part, is_first, value, ConstantU32(state, 0));
 		const auto result = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpGroupNonUniformBitwiseOr, u32, result,
 		                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,

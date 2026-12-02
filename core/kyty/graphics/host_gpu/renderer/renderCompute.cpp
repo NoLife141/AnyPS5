@@ -56,7 +56,7 @@ static void NoteLinkedDispatch(const ShaderModule& module, PipelineCache::Pipeli
 	pipeline.linked_dispatch_noted = true;
 	static const bool trace = [] {
 		const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0);
 	}();
 	if (trace) Log::WriteToConsoleAndLog(fmt::format("[kyty-variant] linked-dispatch shader={:016x} module={:016x}\n",
 	                                                 module.info.shader_hash, module.id));
@@ -151,19 +151,11 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
-	auto& cache = buffer.GetContext().GetTextureCache();
-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource   = program.info.buffers[i];
-		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-		if ((!resource.written || resource.read) && cache.IsMeta(descriptor.Base48())) {
-			return false;
-		}
-	}
-
 	if (program.info.has_bitwise_xor) {
 		return false;
 	}
-	bool clears = false;
+	auto& cache  = buffer.GetContext().GetTextureCache();
+	bool  clears = false;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		if (!program.info.buffers[i].written) {
 			continue;
@@ -174,14 +166,26 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		}
 		clears = true;
 	}
-	for (uint32_t i = 0; clears && i < program.info.buffers.size(); i++) {
+	if (!clears) {
+		return false;
+	}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto& resource = program.info.buffers[i];
+		if (!resource.written || resource.read) {
+			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+			if (cache.IsMeta(descriptor.Base48())) {
+				return false;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		if (program.info.buffers[i].written) {
 			const auto descriptor =
 			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
 			(void)cache.ClearMeta({descriptor.Base48(), descriptor.GetSize()});
 		}
 	}
-	return clears;
+	return true;
 }
 
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
@@ -508,6 +512,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	Common::LockGuard lock(m_context.GetMutex());
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::MissingComputeProgram, 0);
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
 		     thread_group_x, thread_group_y, thread_group_z, mode);
@@ -628,15 +633,23 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const auto& program   = input_info.stage.module->info;
 		const auto& resources = *input_info.stage.resources;
 		buffer.EndRendering();
+		Common::SkipLog::Request(0);
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
-		if (!compiled) return;
+		if (!compiled) {
+			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
+			return;
+		}
 		auto& pipeline = *compiled;
-		if (!RuntimeTablesFit(input_info.stage)) return;
+		if (!RuntimeTablesFit(input_info.stage)) {
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
+			return;
+		}
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
 		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
-			std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
-			          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
+			ShaderRecompiler::IR::WriteDispatchExtent(&bindings.shader_data[program.bindings.dispatch_thread_dword],
+			                                          input_info.dispatch_threads_num,
+			                                          m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress());
 		}
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheDmaBases(m_context, input_info.stage);
@@ -660,7 +673,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		BindSharedMemory(m_context, input_info, bindings);
 		const uint64_t invocations_x = use_thread_dimensions ? 0u
 		    : uint64_t {input_info.threads_num[0]} * thread_group_x;
-		RebindBuffers(bindings, invocations_x);
+		const ShaderRecompiler::IR::BufferReachDispatch reach_dispatch {
+		    .groups  = {thread_group_x, thread_group_y, thread_group_z},
+		    .threads = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]}};
+		RebindBuffers(bindings, invocations_x, rt_pass == 0 || rt_pass >= 5 ? &reach_dispatch : nullptr);
 		m_context.GetOcclusionQueries().WriteForReaders();
 
 		const auto vk_buffer = buffer.Handle();
@@ -1012,6 +1028,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	Common::LockGuard lock(m_context.GetMutex());
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::MissingComputeProgram, 0);
 		return;
 	}
 	ShaderComputeInputInfo input_info {};
@@ -1029,15 +1046,21 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		return;
 	}
 	const auto& program = input_info.stage.module->info;
-	EXIT_IF(program.bindings.UsesPushData());
 	if (input_info.stage.resources->specialization_reads.empty()) {
 		(void)TryConsumeComputeMetaClear(input_info, buffer);
 	}
 	buffer.EndRendering();
+	Common::SkipLog::Request(0);
 	auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
-	if (!compiled) return;
+	if (!compiled) {
+		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
+		return;
+	}
 	auto& pipeline = *compiled;
-	if (!RuntimeTablesFit(input_info.stage)) return;
+	if (!RuntimeTablesFit(input_info.stage)) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
+		return;
+	}
 	auto& bindings = ComputeBindings(input_info.stage);
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
@@ -1063,18 +1086,18 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	const auto [args_buffer, args_offset] =
 	    m_context.GetBufferCache().ObtainRange(args_addr, ArgsSize, false);
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
+	auto&                         stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	const std::array<uint32_t, 8> scratch_init {};
+	constexpr uint32_t            LimitIndex = 4;
+	const auto                    scratch_offset =
+	    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
+	if (const auto dword = program.bindings.dispatch_thread_dword; dword != ShaderRecompiler::IR::PushData::NoStart) {
+		ShaderRecompiler::IR::WriteDispatchExtentAddress(
+		    &bindings.shader_data[dword], stream.BufferDeviceAddress() + scratch_offset + LimitIndex * sizeof(uint32_t));
+	}
 	RebindBuffers(bindings);
 	m_context.GetOcclusionQueries().WriteForReaders();
 	PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings);
-	const auto& shader_data = bindings.shader_data_buffer;
-	const bool  thread_limit =
-	    program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart;
-	EXIT_IF(thread_limit && shader_data.buffer == nullptr);
-
-	auto&      stream  = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-	const std::array<uint32_t, 8> scratch_init {};
-	const auto scratch_offset =
-	    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
 
 	auto&      pass      = ThreadPass(m_indirect_thread_pass, m_context);
 	const auto vk_buffer = buffer.Handle();
@@ -1083,9 +1106,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	const vk::DescriptorBufferInfo infos[] {
 	    {args_buffer->Handle(), args_base, args_offset - args_base + ArgsSize},
 	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
-	    thread_limit
-	        ? vk::DescriptorBufferInfo {shader_data.buffer, shader_data.offset, shader_data.range}
-	        : vk::DescriptorBufferInfo {stream.Handle(), scratch_offset, sizeof(scratch_init)},
+	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
 	};
 	IndirectThreadPass::Push push {};
 	push.local_size[0]  = std::max(cs_regs.cs_regs.num_thread_x, 1u);
@@ -1093,7 +1114,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	push.local_size[2]  = std::max(cs_regs.cs_regs.num_thread_z, 1u);
 	push.args_index     = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
 	push.groups_index   = 0;
-	push.limit_index    = thread_limit ? program.bindings.dispatch_thread_dword : 4u;
+	push.limit_index    = LimitIndex;
 	push.shared_groups  = shared_groups;
 	pass.Record(vk_buffer, infos, push, program.shader_hash);
 
@@ -1138,6 +1159,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::MissingComputeProgram, 0);
 		return;
 	}
 	const ThinOperation thin_operation(*this, Thin::OperationKind::Indirect);
@@ -1167,16 +1189,28 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const auto record = [&](ShaderComputeInputInfo& input_info, uint32_t rt_pass) {
 		buffer.EndRendering();
+		Common::SkipLog::Request(0);
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
-		if (!compiled) return;
+		if (!compiled) {
+			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
+			return;
+		}
 		auto& pipeline = *compiled;
-		if (!RuntimeTablesFit(input_info.stage)) return;
+		if (!RuntimeTablesFit(input_info.stage)) {
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
+			return;
+		}
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
+		const auto& program = input_info.stage.module->info;
+		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+			ShaderRecompiler::IR::WriteDispatchExtent(&bindings.shader_data[program.bindings.dispatch_thread_dword],
+			                                          input_info.dispatch_threads_num,
+			                                          m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress());
+		}
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheDmaBases(m_context, input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
-		const auto& program = input_info.stage.module->info;
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
 		                             PrepareSelfSizedBuffers(m_context, input_info.stage);
 		if (!program.info.uses_dma &&

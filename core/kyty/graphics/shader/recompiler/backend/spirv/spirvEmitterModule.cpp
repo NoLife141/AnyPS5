@@ -243,6 +243,18 @@ void DefineRuntimeImageArray(EmitterState& state, ImageDefinition& definition, c
 	state.builder.RequireCapability(spv::CapabilitySampledImageArrayNonUniformIndexing);
 }
 
+void DefineHeapImageArray(EmitterState& state, ImageDefinition& definition, const IR::ImageResource& image) {
+	definition.type     = ImageType(state, image);
+	const auto array    = state.builder.Type(spv::OpTypeRuntimeArray, definition.type);
+	definition.variable = state.builder.DefineGlobalVariable(
+	    TypePointer(state, spv::StorageClassUniformConstant, array), spv::StorageClassUniformConstant);
+	state.builder.AddAnnotation(spv::OpDecorate, definition.variable, spv::DecorationDescriptorSet, IR::ImageHeapSet);
+	state.builder.AddAnnotation(spv::OpDecorate, definition.variable, spv::DecorationBinding, 0u);
+	definition.pointer_type = TypePointer(state, spv::StorageClassUniformConstant, definition.type);
+	state.builder.RequireExtension("SPV_EXT_descriptor_indexing");
+	state.builder.RequireCapability(spv::CapabilityRuntimeDescriptorArray);
+}
+
 void DefineImageArray(EmitterState& state, ImageDefinition& definition, const IR::ImageResource& image,
                       uint32_t count, uint32_t set, uint32_t binding) {
 	definition.type     = ImageType(state, image);
@@ -339,6 +351,32 @@ void DefineImageArray(EmitterState& state, ImageDefinition& definition, const IR
 	return false;
 }
 
+[[nodiscard]] uint32_t DrawWordCount(const EmitterState& state) {
+	uint32_t count = 0;
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == IR::ValueOpcode::GetDrawWord && inst.Arg(0).IsImmediate()) {
+				count = std::max(count, inst.Arg(0).U32() + 1u);
+			}
+		}
+	}
+	if (state.program.stage == ShaderType::Pixel) {
+		for (const auto& input: state.inputs) {
+			if (input.kind == IR::StageInputKind::Parameter && input.per_vertex &&
+			    PixelParameterIsFlat(state, input.location)) {
+				count = std::max(count, ShaderDrawWords::Flags + 1u);
+			}
+		}
+		for (const auto& output: state.outputs) {
+			if (output.kind == IR::StageOutputKind::Mrt &&
+			    ShaderPixelExportMappingIsData(*state.input_info.pixel, output.index)) {
+				count = std::max(count, ShaderDrawWords::MappingWord(output.index) + 1u);
+			}
+		}
+	}
+	return std::min(count, ShaderDrawWords::Max);
+}
+
 void DefineDescriptors(EmitterState& state) {
 	using Kind = IR::DescriptorBindingKind;
 	auto& info = state.program.info;
@@ -378,7 +416,7 @@ void DefineDescriptors(EmitterState& state) {
 			}
 			auto& definition = state.heap_images[IR::ImageBindingIndex(*kind)];
 			if (image.indirect_resources.empty() && definition.variable == 0) {
-				DefineImageArray(state, definition, image, IR::ImageHeapCapacity, IR::ImageHeapSet, 0u);
+				DefineHeapImageArray(state, definition, image);
 			}
 			continue;
 		}
@@ -421,7 +459,7 @@ void DefineDescriptors(EmitterState& state) {
 	bindings.memory_offset_dword = static_cast<uint32_t>(info.user_data_registers.size());
 	if (info.uses_dispatch_threads) {
 		bindings.dispatch_thread_dword = bindings.memory_offset_dword;
-		bindings.memory_offset_dword += 3u;
+		bindings.memory_offset_dword += IR::DispatchExtentDwords;
 	}
 	if (info.ray_query_mirror) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
@@ -449,12 +487,14 @@ void DefineDescriptors(EmitterState& state) {
 	}
 	bindings.table_block_dwords = table ? 2u : 0u;
 	bindings.clip_plane_dwords = 4u * std::bit_width(state.user_clip_planes);
+	bindings.draw_word_count   = DrawWordCount(state);
 	bindings.push_data_start_dword =
 	    IR::PushData::StartFor(bindings.push_data_start_dword, bindings.ShaderDataDwords());
 	counts[static_cast<size_t>(Kind::ShaderData)] =
 	    bindings.ShaderDataDwords() != 0 && !bindings.UsesPushData();
 	if (state.program.bindings.UsesPushData() || state.program.stage == ShaderType::Mesh ||
-	    state.object_primitive_id_variable != 0) {
+	    state.object_primitive_id_variable != 0 ||
+	    (state.program.stage == ShaderType::Pixel && state.input_info.pixel->ps_ancillary)) {
 		const auto type              = PushConstantBlockType(state);
 		state.push_constant_variable = state.builder.DefineGlobalVariable(
 		    TypePointer(state, spv::StorageClassPushConstant, type), spv::StorageClassPushConstant);
@@ -584,11 +624,6 @@ void DefineDescriptors(EmitterState& state) {
 				                 counts[index], 0u, IR::NativeBinding(state.program.stage, kind));
 				state.builder.AddName(definition.variable,
 				                      ("image_" + std::to_string(static_cast<uint32_t>(kind))).c_str());
-				if (std::ranges::any_of(state.program.info.images, [&](const IR::ImageResource& image) {
-					    return IR::NarrowImageAtomic(image) && IR::DescriptorBindingForImage(image) == kind;
-				    })) {
-					state.builder.AddAnnotation(spv::OpDecorate, definition.variable, spv::DecorationCoherent);
-				}
 				if (image_tables[IR::ImageBindingIndex(kind)]) {
 					state.builder.RequireVersion(0x00010500u);
 					state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
@@ -793,6 +828,13 @@ void DefineInputs(EmitterState& state) {
 			add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		}
 	} else if (state.program.lane_local && state.program.info.subgroup_local_invocation_id) {
+		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
+	}
+	if (state.program.stage == ShaderType::Compute && state.input_info.compute->host_subgroup_size != 0u &&
+	    state.input_info.compute->host_subgroup_size < 32u &&
+	    std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
+		    return (buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u;
+	    })) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 	}
 	for (auto& input: state.inputs) {
@@ -1077,7 +1119,7 @@ void DefineModule(EmitterState& state) {
 	const bool physical_addresses =
 	    state.program.info.uses_dma || state.program.info.uses_image_heap ||
 	    state.program.info.uses_device_address || state.program.info.ray_query_mirror ||
-	    state.program.table_mode;
+	    state.program.info.uses_dispatch_threads || state.program.table_mode;
 	if (physical_addresses) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);

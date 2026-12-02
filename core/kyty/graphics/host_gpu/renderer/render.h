@@ -29,6 +29,10 @@
 
 namespace Libs::Graphics {
 
+namespace ShaderRecompiler::IR {
+struct BufferReachDispatch;
+}
+
 namespace HW {
 class Context;
 class UserConfig;
@@ -54,7 +58,8 @@ struct TextureDescDerivation {
 	vk::Format              view_format       = vk::Format::eUndefined;
 	uint64_t                size              = 0;
 	std::string unsupported;
-	bool        unknown_tiling = false;
+	RunReport::NullImageCause refusal {};
+	bool                      unknown_tiling = false;
 	struct Found {
 		TableImageRef           image;
 		TextureCache::ImageDesc desc;
@@ -117,6 +122,7 @@ struct SubmitInfo {
 	std::array<void*, MaxSemaphores>                  wait_gate_owners {};
 	uint32_t                                          num_wait_semaphores   = 0;
 	uint32_t                                          num_signal_semaphores = 0;
+	bool                                              ends_frame            = false;
 
 	void AddWait(vk::Semaphore semaphore, uint64_t tick = 1,
 	             vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
@@ -296,10 +302,13 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
+	void CompleteShaderData(PreparedBindings& prepared, std::span<const uint32_t> clip_planes,
+	                        std::span<const uint32_t> draw_words);
 	PreparedBindings& ComputeBindings(const ShaderStageRuntime& runtime);
 	PreparedBindings& GraphicsStageBindings(const ShaderStageRuntime& runtime);
 	void FindBuffers(std::span<PreparedBindings* const> stages);
-	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0);
+	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0,
+	                                             const ShaderRecompiler::IR::BufferReachDispatch* dispatch = nullptr);
 	void                           RebindImages(PreparedBindings& bindings);
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
@@ -479,9 +488,14 @@ private:
 			ShaderRecompiler::IR::DescriptorValue source;
 			TableImageRef                         pinned;
 			bool always            = false;
+			bool always_watched    = false;
 			bool unchecked_backing = false;
 			GuestRange span_range;
 			GuestRange span_metadata;
+		};
+		struct WatchedAlways {
+			uint32_t                             element = 0;
+			TextureCache::ColorClearWatchAliases aliases {};
 		};
 		struct PageSpan {
 			uint64_t first   = 0;
@@ -504,10 +518,21 @@ private:
 		uint64_t                             max_span = 0;
 		std::vector<uint32_t>                always;
 		std::vector<uint32_t>                always_settled;
+		std::vector<WatchedAlways>           always_watched;
+		GuestPageFilter                      watched_filter;
 		uint64_t                             settled_clear_epoch   = 0;
 		uint64_t                             settled_backing_epoch = 0;
 		uint64_t                             settled_set_epoch     = 0;
 		bool                                 settled_dirty         = false;
+		uint64_t                             watched_clear_epoch       = 0;
+		uint64_t                             watched_backing_epoch     = 0;
+		uint64_t                             watched_set_epoch         = 0;
+		uint64_t                             watched_meta_epoch        = 0;
+		uint64_t                             watched_gpu_epoch         = 0;
+		uint64_t                             watched_hot_gen           = 0;
+		uint64_t                             watched_clear_watch_epoch = 0;
+		uint64_t                             watched_image_epoch       = 0;
+		bool                                 watched_dirty             = false;
 		std::vector<uint32_t>                unchecked_backing;
 		bool                                 compute = false;
 		std::vector<uint64_t>                marks;
@@ -703,8 +728,7 @@ private:
 	                                                      const ShaderIndirectOffsets& indirect_offsets,
 	                                                      bool indirect_draw);
 	[[nodiscard]] bool PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_resolved,
-	                                          const DrawCallInfo& draw, DrawRenderState& state, bool prefer_generic = true,
-	                                          bool prefer_compact = true);
+	                                          const DrawCallInfo& draw, DrawRenderState& state, bool prefer_generic = true);
 	void               ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                       const DrawRenderState& state, const DrawEmitInfo& emit,
 	                                       const DrawIndexBufferSource& index_source);
@@ -805,6 +829,12 @@ private:
 		static constexpr uint8_t UncheckedListed   = 8u;
 		static constexpr uint8_t AlwaysSettled     = 16u;
 		static constexpr uint8_t AlwaysSettledListed = 32u;
+		static constexpr uint8_t AlwaysWatched       = 64u;
+		static constexpr uint8_t AlwaysWatchedListed = 128u;
+		struct WatchedAlways {
+			uint32_t                             slot = 0;
+			TextureCache::ColorClearWatchAliases aliases {};
+		};
 		std::vector<Range>                                  ranges;
 		std::vector<TableElementResolution*>                elements;
 		std::vector<vk::DescriptorImageInfo>                infos;
@@ -820,6 +850,8 @@ private:
 		uint64_t                                            max_span     = 0;
 		std::vector<uint32_t>                               always;
 		std::vector<uint32_t>                               always_settled;
+		std::vector<WatchedAlways>                          always_watched;
+		GuestPageFilter                                     watched_filter;
 		std::vector<uint32_t>                               unchecked;
 		std::vector<Set>                                    ring;
 		std::vector<std::pair<uint64_t, uint32_t>>          log;
@@ -831,6 +863,14 @@ private:
 		uint64_t                                            settled_clear_epoch   = 0;
 		uint64_t                                            settled_backing_epoch = 0;
 		uint64_t                                            settled_set_epoch     = 0;
+		uint64_t                                            watched_clear_epoch       = 0;
+		uint64_t                                            watched_backing_epoch     = 0;
+		uint64_t                                            watched_set_epoch         = 0;
+		uint64_t                                            watched_meta_epoch        = 0;
+		uint64_t                                            watched_gpu_epoch         = 0;
+		uint64_t                                            watched_hot_gen           = 0;
+		uint64_t                                            watched_clear_watch_epoch = 0;
+		uint64_t                                            watched_image_epoch       = 0;
 		uint64_t                                            version       = 1;
 		uint64_t                                            log_floor     = 1;
 		uint64_t                                            grow_version  = 1;
@@ -841,6 +881,7 @@ private:
 		uint32_t                                            current       = UINT32_MAX;
 		bool                                                built         = false;
 		bool                                                settled_dirty = false;
+		bool                                                watched_dirty = false;
 	};
 	struct RuntimeTableStats {
 		uint64_t dispatches    = 0;
@@ -948,6 +989,7 @@ private:
 	                                                                                nullptr};
 	std::unique_ptr<ResolvedDraw, void (*)(ResolvedDraw*)> m_translate_scratch {nullptr, nullptr};
 	ResolvedDraw*                                                  m_resolved_draw = nullptr;
+	ProgramResolution*                                             m_resolved_programs = nullptr;
 	[[nodiscard]] ExecuteCause MissingAheadCause() const noexcept;
 	[[nodiscard]] bool         RevalidateAhead(ResolvedDraw& resolved, bool dispatch);
 	const ShaderModule* ResolveComputeHere(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& input_info);

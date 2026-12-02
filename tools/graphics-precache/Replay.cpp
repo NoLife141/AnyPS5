@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/presentation/window.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
 
@@ -95,7 +96,7 @@ struct PipelineCacheTestAccess {
 			pipeline.pipeline = nullptr;
 			lastResult = VK_NOT_READY;
 			requireCacheHit = true;
-			const bool ready = linked && cache.m_libraries->Link(pipeline, key, stages, true);
+			const bool ready = linked && cache.m_libraries->Link(pipeline, key, stages, PipelineLibraries::LinkMode::Ready);
 			requireCacheHit = false;
 			std::printf("pipeline %zu %s %d %d\n", i, ready ? "ready" : "failed", linked, static_cast<int>(lastResult));
 			std::fflush(stdout);
@@ -128,6 +129,7 @@ int main(int argc, char** argv) {
 	}
 	Common::InitializeThreads();
 	KytyShim::StartRuntime();
+	ShaderRecompiler::IR::ConfigureRecompiler();
 	GraphicContext graphics;
 	std::string error;
 	if (!CreateHeadlessVulkan(graphics, nullptr, error) || !graphics.pipeline_library_enabled || !graphics.pipeline_cache_lookup_enabled) {
@@ -137,7 +139,7 @@ int main(int argc, char** argv) {
 	KytyShim::ReportNativeRayTracing(graphics);
 	createGraphicsPipelines = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = VerifyLink;
-	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
+	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
 	struct OfflineHeap final: ShaderRecompiler::IR::ImageHeapSource {
 		bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
 			return false;

@@ -8,16 +8,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -139,6 +143,56 @@ struct ModuleSpyState {
 
 ModuleSpyState g_spy;
 
+PFN_vkCreateGraphicsPipelines g_real_create_graphics = nullptr;
+std::atomic<uint32_t>         g_fragment_libraries {0};
+
+VKAPI_ATTR VkResult VKAPI_CALL SpyCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                          const VkGraphicsPipelineCreateInfo* infos,
+                                                          const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+	const auto result = g_real_create_graphics(device, cache, count, infos, allocator, pipelines);
+	if (result == VK_SUCCESS) {
+		for (uint32_t i = 0; i < count; i++) {
+			for (auto* next = static_cast<const VkBaseInStructure*>(infos[i].pNext); next != nullptr; next = next->pNext) {
+				if (next->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT &&
+				    (reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(next)->flags &
+				     VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0) {
+					g_fragment_libraries++;
+				}
+			}
+		}
+	}
+	return result;
+}
+
+struct RestoreGate {
+	std::mutex                   mutex;
+	std::condition_variable      changed;
+	PFN_vkCreateGraphicsPipelines real_create = nullptr;
+	std::thread::id              owner;
+	bool                         armed  = false;
+	uint32_t                     inside = 0;
+	uint32_t                     held   = 0;
+};
+
+RestoreGate g_gate;
+
+VKAPI_ATTR VkResult VKAPI_CALL GatedCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                           const VkGraphicsPipelineCreateInfo* infos,
+                                                           const VkAllocationCallbacks* allocator,
+                                                           VkPipeline* pipelines) {
+	{
+		std::unique_lock lock(g_gate.mutex);
+		if (g_gate.armed && std::this_thread::get_id() != g_gate.owner) {
+			++g_gate.inside;
+			++g_gate.held;
+			g_gate.changed.notify_all();
+			g_gate.changed.wait(lock, [] { return !g_gate.armed; });
+			--g_gate.inside;
+		}
+	}
+	return g_gate.real_create(device, cache, count, infos, allocator, pipelines);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL SpyCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo,
                                                      const VkAllocationCallbacks* pAllocator,
                                                      VkShaderModule* pShaderModule) {
@@ -222,6 +276,7 @@ int DrawGplGeneratedModuleLifetime() {
 	vk::PhysicalDeviceMeshShaderPropertiesEXT  selected_mesh_props {};
 	uint32_t                                   family                 = 0;
 	bool                                       has_barycentric        = false;
+	bool                                       has_binaries           = false;
 	bool                                       lacking_device_features = false;
 	for (const auto candidate: KytyShimTests::SelectPhysicalDevicesForFixture(
 	         Checked(instance.enumeratePhysicalDevices(), "device enumeration"))) {
@@ -241,8 +296,12 @@ int DrawGplGeneratedModuleLifetime() {
 			continue;
 		}
 		const bool candidate_bary = has_ext(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+		const bool candidate_binaries = has_ext(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
+		                                has_ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
 
 		vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_features;
+		vk::PhysicalDevicePipelineBinaryFeaturesKHR             binary_features;
+		vk::PhysicalDeviceMaintenance5FeaturesKHR              maintenance5;
 		vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT   gpl_features;
 		vk::PhysicalDeviceMeshShaderFeaturesEXT                mesh_features;
 		vk::PhysicalDeviceDepthClipControlFeaturesEXT          depth_clip_control;
@@ -257,6 +316,11 @@ int DrawGplGeneratedModuleLifetime() {
 		depth_clip_control.pNext = &depth_clip_enable;
 		depth_clip_enable.pNext  = candidate_bary ? &bary_features : nullptr;
 		features.pNext           = &v13_features;
+		if (candidate_binaries) {
+			maintenance5.pNext = depth_clip_enable.pNext;
+			binary_features.pNext = &maintenance5;
+			depth_clip_enable.pNext = &binary_features;
+		}
 		candidate.getFeatures2(&features);
 
 		const auto families = candidate.getQueueFamilyProperties();
@@ -290,6 +354,7 @@ int DrawGplGeneratedModuleLifetime() {
 		selected_mesh_props = mesh_props;
 		family              = static_cast<uint32_t>(graphics - families.begin());
 		has_barycentric     = candidate_bary && bary_features.fragmentShaderBarycentric;
+		has_binaries        = candidate_binaries && binary_features.pipelineBinaries && maintenance5.maintenance5;
 		if (!software) break;
 	}
 	if (!physical) {
@@ -313,6 +378,10 @@ int DrawGplGeneratedModuleLifetime() {
 	if (has_barycentric) {
 		enabled_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
 	}
+	if (has_binaries) {
+		enabled_extensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+		enabled_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+	}
 	const float               priority = 1.0f;
 	vk::DeviceQueueCreateInfo queue_info;
 	queue_info.queueFamilyIndex = family;
@@ -321,6 +390,10 @@ int DrawGplGeneratedModuleLifetime() {
 
 	vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_features;
 	bary_features.fragmentShaderBarycentric = VK_TRUE;
+	vk::PhysicalDevicePipelineBinaryFeaturesKHR binary_features;
+	binary_features.pipelineBinaries = VK_TRUE;
+	vk::PhysicalDeviceMaintenance5FeaturesKHR maintenance5;
+	maintenance5.maintenance5 = VK_TRUE;
 	vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features;
 	gpl_features.graphicsPipelineLibrary = VK_TRUE;
 	vk::PhysicalDeviceMeshShaderFeaturesEXT mesh_features;
@@ -341,6 +414,11 @@ int DrawGplGeneratedModuleLifetime() {
 	gpl_features.pNext            = &depth_clip_control;
 	depth_clip_control.pNext      = &depth_clip_enable;
 	depth_clip_enable.pNext       = has_barycentric ? &bary_features : nullptr;
+	if (has_binaries) {
+		maintenance5.pNext = depth_clip_enable.pNext;
+		binary_features.pNext = &maintenance5;
+		depth_clip_enable.pNext = &binary_features;
+	}
 	vk::PhysicalDeviceFeatures2 features;
 	features.features.shaderInt64        = VK_TRUE;
 	features.features.tessellationShader = VK_TRUE;
@@ -433,6 +511,55 @@ int DrawGplGeneratedModuleLifetime() {
 	rect_pipeline.native_bindings = true;
 	CreateGraphicsPipelineLayout(graphics, rect_pipeline, rect_key, rect_stages);
 
+	if (has_binaries) {
+		namespace fs = std::filesystem;
+		const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+		const auto directory = fs::temp_directory_path() / ("kyty-gpl-binaries-" + std::to_string(nonce));
+		graphics.compute_pipeline_binaries = true;
+		graphics.compute_pipeline_binary_directory = directory;
+		graphics.driver_id = driver.driverID;
+		const auto destroy = [&](const BuiltGraphicsPipelineLibrary& library) {
+			MemoryTelemetry::Destroy(device, library.pipeline);
+			for (auto module: library.owned_modules) device.destroyShaderModule(module, nullptr);
+		};
+		for (const auto part: {PipelineLibraryPart::PreRasterization, PipelineLibraryPart::FragmentShader,
+		                       PipelineLibraryPart::VertexInput, PipelineLibraryPart::FragmentOutput}) {
+			const bool probed = part == PipelineLibraryPart::PreRasterization || part == PipelineLibraryPart::FragmentShader;
+			const auto on_disk = [&] {
+				return GraphicsPipelineLibraryOnDisk(graphics, rect_pipeline.pipeline_layout, rect_key, rect_stages, part);
+			};
+			const auto file_count = [&] {
+				std::error_code missing;
+				if (!fs::exists(directory, missing)) return size_t {0};
+				return static_cast<size_t>(std::distance(fs::directory_iterator(directory), fs::directory_iterator {}));
+			};
+			const auto before       = file_count();
+			const bool found_before = on_disk();
+			const auto capture      = CreateGraphicsPipelineLibrary(
+			    graphics, rect_pipeline.pipeline_layout, true, rect_key, rect_stages, part, {}, {});
+			Require(static_cast<bool>(capture.pipeline), "could not build a graphics pipeline library");
+			const bool wrote = file_count() > before;
+			Require(capture.restored != wrote, wrote ? "a compiled graphics pipeline library was counted as restored"
+			                                         : "a library created from a binary already on disk was not counted as restored");
+			Require(!probed || found_before != wrote, "the probe before the capture disagrees with the binaries on disk");
+			destroy(capture);
+			Require(on_disk() == probed, probed ? "a captured stage library was not found on disk"
+			                                    : "a state library was probed on disk");
+			const auto restore = CreateGraphicsPipelineLibrary(
+			    graphics, rect_pipeline.pipeline_layout, true, rect_key, rect_stages, part, {},
+			    vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+			Require(static_cast<bool>(restore.pipeline), "could not restore a graphics pipeline library");
+			Require(restore.restored, "a graphics pipeline library restored from its binary was not counted as restored");
+			destroy(restore);
+		}
+		graphics.compute_pipeline_binaries = false;
+		graphics.compute_pipeline_binary_directory.clear();
+		const auto files = static_cast<size_t>(std::distance(fs::directory_iterator(directory), fs::directory_iterator {}));
+		Require(files >= 2 && files <= 4, "graphics pipeline library files are missing or duplicated");
+		fs::remove_all(directory);
+		std::printf("%s: captured and restored four library parts using %zu files\n", Name, files);
+	}
+
 	g_spy.real_create           = dispatch.vkCreateShaderModule;
 	g_spy.real_destroy          = dispatch.vkDestroyShaderModule;
 	g_spy.real_destroy_pipeline = dispatch.vkDestroyPipeline;
@@ -448,6 +575,8 @@ int DrawGplGeneratedModuleLifetime() {
 	dispatch.vkCreateShaderModule  = SpyCreateShaderModule;
 	dispatch.vkDestroyShaderModule = SpyDestroyShaderModule;
 	dispatch.vkDestroyPipeline     = SpyDestroyPipeline;
+	g_real_create_graphics         = dispatch.vkCreateGraphicsPipelines;
+	dispatch.vkCreateGraphicsPipelines = SpyCreateGraphicsPipelines;
 
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -506,6 +635,27 @@ int DrawGplGeneratedModuleLifetime() {
 		            g_spy.destroyed_before_pipeline == 0u,
 		        "retiring a library must destroy its generated task shader after its pipeline");
 	}
+
+	auto depth_key                        = mesh_key;
+	depth_key.stage_ids                   = {401u, 0u, 0u, 0u};
+	depth_key.rendering.color_count       = 0u;
+	depth_key.rendering.depth_format      = vk::Format::eD32Sfloat;
+	depth_key.static_params.topology      = vk::PrimitiveTopology::eTriangleList;
+	depth_key.static_params.color_mask[0] = 0u;
+	const PipelineLibraries::Stages depth_stages {&rect_vs_mod, nullptr, nullptr, nullptr};
+	PipelineCache::Pipeline         depth_pipeline {};
+	depth_pipeline.native_bindings = true;
+	CreateGraphicsPipelineLayout(graphics, depth_pipeline, depth_key, depth_stages);
+	const auto before_prepare = g_fragment_libraries.load();
+	Require(libraries->PrepareStage(GraphicsPipelineKey {}, PipelineLibraries::Stages {}, true, true),
+	        "the fragment library without a pixel stage did not build");
+	const auto prepared_fragment = g_fragment_libraries.load();
+	Require(prepared_fragment > before_prepare,
+	        "preparing the fragment library without a pixel stage must create a fragment library");
+	Require(PipelineLibraries::Eligible(depth_stages) && libraries->Link(depth_pipeline, depth_key, depth_stages),
+	        "PipelineLibraries::Link failed for a pipeline without a pixel stage");
+	Require(g_fragment_libraries.load() == prepared_fragment,
+	        "a draw without a pixel stage must link the fragment library prepared ahead");
 
 	const auto memory_types = physical.getMemoryProperties();
 	const auto allocate = [&](const vk::MemoryRequirements& needs, vk::MemoryPropertyFlags flags,
@@ -711,6 +861,10 @@ int DrawGplGeneratedModuleLifetime() {
 	device.freeMemory(image_memory);
 	device.destroyBuffer(indirect_buf);
 	device.freeMemory(indirect_mem);
+	device.destroyPipeline(depth_pipeline.pipeline);
+	device.destroyPipelineLayout(depth_pipeline.pipeline_layout);
+	device.destroyDescriptorSetLayout(depth_pipeline.descriptor_set_layout);
+	device.destroyDescriptorSetLayout(depth_pipeline.fragment_set_layout);
 	device.destroyPipeline(rect_pipeline.pipeline);
 	device.destroyPipelineLayout(rect_pipeline.pipeline_layout);
 	device.destroyDescriptorSetLayout(rect_pipeline.descriptor_set_layout);
@@ -745,6 +899,98 @@ int DrawGplGeneratedModuleLifetime() {
 	        "PipelineLibraries teardown leaked " + std::to_string(remaining_live) + " generated shader module(s)");
 	Require(early_destroys == 0u,
 	        "PipelineLibraries destroyed a generated shader module before destroying its library pipeline");
+
+	if (has_binaries) {
+		namespace fs = std::filesystem;
+		const auto nonce     = std::chrono::steady_clock::now().time_since_epoch().count();
+		const auto directory = fs::temp_directory_path() / ("kyty-gpl-restore-" + std::to_string(nonce));
+		const auto file_count = [&] {
+			std::error_code missing;
+			if (!fs::exists(directory, missing)) return size_t {0};
+			return static_cast<size_t>(std::distance(fs::directory_iterator(directory), fs::directory_iterator {}));
+		};
+		graphics.compute_pipeline_binaries         = true;
+		graphics.compute_pipeline_binary_directory = directory;
+		graphics.driver_id                         = driver.driverID;
+		Config::Initialize();
+
+		auto restore_key                        = mesh_key;
+		restore_key.stage_ids                   = {501u, 0u, 0u, 502u};
+		restore_key.static_params.topology      = vk::PrimitiveTopology::eTriangleList;
+		const PipelineLibraries::Stages restore_stages {&rect_vs_mod, nullptr, nullptr, &solid_ps_mod};
+		const auto make_cache = [&] {
+			graphics.pipeline_library_enabled = false;
+			auto owner                        = std::make_unique<PipelineCache>(graphics, nullptr);
+			graphics.pipeline_library_enabled = true;
+			return owner;
+		};
+		const auto destroy_pipeline = [&](PipelineCache::Pipeline& pipeline) {
+			device.destroyPipeline(pipeline.pipeline);
+			device.destroyPipelineLayout(pipeline.pipeline_layout);
+			device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout);
+			device.destroyDescriptorSetLayout(pipeline.fragment_set_layout);
+		};
+
+		{
+			auto                    seed_cache     = make_cache();
+			auto                    seed_libraries = std::make_unique<PipelineLibraries>(*seed_cache);
+			PipelineCache::Pipeline seed {};
+			CreateGraphicsPipelineLayout(graphics, seed, restore_key, restore_stages);
+			Require(seed_libraries->Link(seed, restore_key, restore_stages),
+			        "the seed link of the restore check failed");
+			destroy_pipeline(seed);
+			seed_libraries.reset();
+			seed_cache.reset();
+		}
+		const auto seeded = file_count();
+		Require(seeded >= 2u, "the seed link did not write its stage library binaries");
+
+		auto lazy_cache     = make_cache();
+		auto lazy_libraries = std::make_unique<PipelineLibraries>(*lazy_cache);
+		{
+			std::lock_guard lock(g_gate.mutex);
+			g_gate.real_create = dispatch.vkCreateGraphicsPipelines;
+			g_gate.owner       = std::this_thread::get_id();
+			g_gate.armed       = true;
+			g_gate.inside      = 0;
+			g_gate.held        = 0;
+		}
+		dispatch.vkCreateGraphicsPipelines = GatedCreateGraphicsPipelines;
+		lazy_libraries->Prepare(restore_key, restore_stages, false);
+		bool both_held = false;
+		{
+			std::unique_lock lock(g_gate.mutex);
+			both_held = g_gate.changed.wait_for(lock, std::chrono::seconds(10), [] { return g_gate.inside == 2u; });
+		}
+		std::thread release([] {
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			std::lock_guard lock(g_gate.mutex);
+			g_gate.armed = false;
+			g_gate.changed.notify_all();
+		});
+		const auto asked    = std::chrono::steady_clock::now();
+		const bool linkable = both_held && lazy_libraries->Linkable(restore_key, restore_stages);
+		const auto waited   = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked);
+		release.join();
+		dispatch.vkCreateGraphicsPipelines = g_gate.real_create;
+		Require(both_held, "the background library threads did not take both stage libraries");
+		Require(linkable, "a stage library a background thread was restoring from its binary was refused by the "
+		                  "ready path instead of awaited");
+		PipelineCache::Pipeline ready {};
+		CreateGraphicsPipelineLayout(graphics, ready, restore_key, restore_stages);
+		Require(lazy_libraries->Link(ready, restore_key, restore_stages, PipelineLibraries::LinkMode::Ready) && ready.pipeline,
+		        "the ready-only link of restored stage libraries failed");
+		destroy_pipeline(ready);
+		Require(file_count() == seeded, "the ready path compiled a stage library instead of restoring it");
+		lazy_libraries.reset();
+		lazy_cache.reset();
+		Config::Shutdown();
+		graphics.compute_pipeline_binaries = false;
+		graphics.compute_pipeline_binary_directory.clear();
+		fs::remove_all(directory);
+		std::printf("%s: the ready path awaited %u stage libraries restored in the background (%lld ms)\n", Name,
+		            g_gate.held, static_cast<long long>(waited.count()));
+	}
 
 	device.destroyShaderModule(solid_ps_mod.module);
 	device.destroyShaderModule(rect_vs_mod.module);

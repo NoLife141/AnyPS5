@@ -32,6 +32,20 @@ constexpr bool StoredPipelineKeyLayout(uint32_t version) {
 			       offsetof(PipelineStaticParameters, color_mask) == 17 &&
 			       offsetof(PipelineStaticParameters, color_srcblend) == 54 &&
 			       offsetof(PipelineStaticParameters, blend_enable) == 110;
+		case 2:
+			return sizeof(PipelineRenderingState) == 44 && sizeof(PipelineVertexInputState) == 322 &&
+#if defined(ANYPS5_KYTY)
+			       sizeof(PipelineStaticParameters) == 130 && sizeof(GraphicsPipelineKey) == 528 &&
+			       offsetof(PipelineStaticParameters, mesh_layer_base) == 122 &&
+#else
+			       sizeof(PipelineStaticParameters) == 126 && sizeof(GraphicsPipelineKey) == 524 &&
+			       offsetof(PipelineStaticParameters, mesh_layer_base) == 118 &&
+#endif
+			       offsetof(GraphicsPipelineKey, rendering) == 32 && offsetof(GraphicsPipelineKey, vertex_input) == 76 &&
+			       offsetof(GraphicsPipelineKey, static_params) == 398 &&
+			       offsetof(PipelineStaticParameters, color_mask) == 17 &&
+			       offsetof(PipelineStaticParameters, color_srcblend) == 54 &&
+			       offsetof(PipelineStaticParameters, blend_enable) == 110;
 		default: return false;
 	}
 }
@@ -223,6 +237,8 @@ bool FormatStoreHeaderDiff(std::span<const uint8_t> stored_header, std::span<con
 	check("f32_product_no_contraction", stored_profile.f32_product_no_contraction,
 	      expected_profile.f32_product_no_contraction);
 	check("maintenance8", stored_profile.maintenance8, expected_profile.maintenance8);
+	check("maximal_reconvergence", stored_profile.maximal_reconvergence, expected_profile.maximal_reconvergence);
+	check("subgroup_extended_types", stored_profile.subgroup_extended_types, expected_profile.subgroup_extended_types);
 	check("float_min_max", static_cast<uint32_t>(stored_profile.float_min_max),
 	      static_cast<uint32_t>(expected_profile.float_min_max));
 	check("native_float16", stored_profile.native_float16, expected_profile.native_float16);

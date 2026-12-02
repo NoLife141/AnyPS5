@@ -57,6 +57,7 @@ struct ImageHeapList {
 	const ImageResource*             root     = nullptr;
 	std::span<const DescriptorValue> values;
 	const ImageTableSnapshot*        table = nullptr;
+	std::span<const uint32_t>        fixed_kinds;
 };
 
 class ImageHeapSource {
@@ -86,6 +87,7 @@ struct SrtRuntime {
 	bool (*pending_write)(uint64_t address, uint32_t& value) = nullptr;
 	std::span<const uint32_t> call_words;
 	bool runtime_stride = false;
+	bool runtime_compute_buffer_addresses = false;
 #if defined(ANYPS5_KYTY)
 	bool defer_flat_loads = false;
 	bool note_around_loads = false;

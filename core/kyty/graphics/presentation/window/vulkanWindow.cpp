@@ -485,12 +485,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		LOGF("Vulkan GPU markers: VK_AMD_buffer_marker %s\n", graphics.buffer_marker_enabled ? "true" : "false");
 	}
 	vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT report_feature {};
-	bool collect_driver_memory = true;
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (const char* value = std::getenv("KYTY_DISABLE_DEVICE_MEMORY_REPORT"); value != nullptr && std::string_view(value) == "1") {
-		collect_driver_memory = false;
-	}
-#endif
+	const char* disable_memory_report = std::getenv("KYTY_DISABLE_DEVICE_MEMORY_REPORT");
+	const bool collect_driver_memory = disable_memory_report == nullptr || std::string_view(disable_memory_report) != "1";
 	if (HasExtension(available_extensions, VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME)) {
 		vk::PhysicalDeviceFeatures2 query {.pNext = &report_feature};
 		physical_device.getFeatures2(&query);
@@ -509,6 +505,17 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		}
 	}
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	vk::PhysicalDeviceMemoryPriorityFeaturesEXT memory_priority_feature {};
+	if (HasExtension(available_extensions, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
+		vk::PhysicalDeviceFeatures2 query {.pNext = &memory_priority_feature};
+		physical_device.getFeatures2(&query);
+		if (memory_priority_feature.memoryPriority) {
+			add(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+			graphics.memory_priority_ext_enabled = true;
+		}
+	}
+	std::fprintf(stderr, "Vulkan memory priority: priority=%s pageable=false\n",
+	             graphics.memory_priority_ext_enabled ? "true" : "false");
 	if (add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
 		vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceExternalMemoryHostPropertiesEXT> host_properties;
 		physical_device.getProperties2(&host_properties.get<vk::PhysicalDeviceProperties2>());
@@ -516,7 +523,23 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		graphics.host_pointer_alignment =
 		    host_properties.get<vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>().minImportedHostPointerAlignment;
 	}
+#ifdef __linux__
+	if (const char* value = std::getenv("KYTY_HOST_IMPORT_DMA_BUF"); value != nullptr && std::string_view(value) == "1" &&
+	    HasExtension(available_extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+	    HasExtension(available_extensions, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+		add(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+		graphics.external_memory_dma_buf_enabled = add(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+	}
+#endif
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+	vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence {};
+	if (HasExtension(available_extensions, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {
+		vk::PhysicalDeviceFeatures2 query {.pNext = &reconvergence};
+		physical_device.getFeatures2(&query);
+		reconvergence.pNext = nullptr;
+		graphics.maximal_reconvergence_enabled =
+		    reconvergence.shaderMaximalReconvergence != VK_FALSE && add(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+	}
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
@@ -614,6 +637,21 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		}
 	}
 	LOGF("Vulkan graphics pipeline libraries: %s\n", graphics.pipeline_library_enabled ? "true" : "false");
+#if !defined(__APPLE__)
+	if (HasExtension(available_extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>
+		    dynamic_state3;
+		physical_device.getFeatures2(&dynamic_state3.get<vk::PhysicalDeviceFeatures2>());
+		graphics.dynamic_depth_clip_enabled =
+		    dynamic_state3.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>()
+		        .extendedDynamicState3DepthClipEnable == VK_TRUE;
+		if (graphics.dynamic_depth_clip_enabled) {
+			add(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+		}
+	}
+#endif
+	SetDynamicDepthClip(graphics.dynamic_depth_clip_enabled);
+	LOGF("Vulkan dynamic depth clip: %s\n", graphics.dynamic_depth_clip_enabled ? "true" : "false");
 	if (HasExtension(available_extensions, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME)) {
 		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT>
 		    interlock_features;
@@ -658,6 +696,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.shader_float16_enabled    = supported12.shaderFloat16 != VK_FALSE;
 	LOGF("Vulkan half precision: %s\n", graphics.shader_float16_enabled ? "native" : "software");
 	features12.shaderSharedInt64Atomics = supported12.shaderSharedInt64Atomics;
+	features12.shaderSubgroupExtendedTypes = supported12.shaderSubgroupExtendedTypes;
+	graphics.subgroup_extended_types_enabled = supported12.shaderSubgroupExtendedTypes != VK_FALSE;
 	features12.samplerFilterMinmax      = supported12.samplerFilterMinmax;
 	features12.runtimeDescriptorArray   = supported12.runtimeDescriptorArray;
 	features12.descriptorBindingVariableDescriptorCount = supported12.descriptorBindingVariableDescriptorCount;
@@ -726,6 +766,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    robustness2_props.robustStorageBufferAccessSizeAlignment == 1u;
 	graphics.r8_srgb_views   = graphics.SamplesFiltered(vk::Format::eR8Srgb);
 	graphics.r8g8_srgb_views = graphics.SamplesFiltered(vk::Format::eR8G8Srgb);
+	ShaderRecompiler::IR::SetHostSrgbViews(graphics.r8_srgb_views, graphics.r8g8_srgb_views);
 	constexpr auto blended_target = vk::FormatFeatureFlagBits::eColorAttachment |
 	                                vk::FormatFeatureFlagBits::eColorAttachmentBlend;
 	graphics.r4g4b4a4_render_targets =
@@ -981,11 +1022,28 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		interlock_enabled.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext       = &interlock_enabled;
 	}
+	vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic_depth_clip {.extendedDynamicState3DepthClipEnable = VK_TRUE};
+	if (graphics.dynamic_depth_clip_enabled) {
+		auto& device_info        = create.get<vk::DeviceCreateInfo>();
+		dynamic_depth_clip.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext        = &dynamic_depth_clip;
+	}
 #endif
 	if (graphics.present_fences_enabled) {
 		auto& device_info = create.get<vk::DeviceCreateInfo>();
 		presentation.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext = &presentation;
+	}
+	if (graphics.maximal_reconvergence_enabled) {
+		auto& device_info   = create.get<vk::DeviceCreateInfo>();
+		reconvergence.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext   = &reconvergence;
+	}
+	if (graphics.memory_priority_ext_enabled) {
+		auto& device_info = create.get<vk::DeviceCreateInfo>();
+		memory_priority_feature.memoryPriority = VK_TRUE;
+		memory_priority_feature.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext = &memory_priority_feature;
 	}
 	vk::DeviceDeviceMemoryReportCreateInfoEXT report {};
 	if (report_feature.deviceMemoryReport) {
@@ -1047,6 +1105,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 #endif
 	RequireVulkanSuccess(created, "vkCreateDevice");
+	graphics.image_heap_descriptor_indexing = features12.runtimeDescriptorArray != VK_FALSE;
 	if (KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && profile != nullptr) {
 		const auto& properties = graphics.physical_device_properties;
 		std::vector<std::string> queues;
@@ -1436,7 +1495,7 @@ void WindowContext::CreateVulkan() {
 	}
 
 	graphic_ctx.StartMemoryMinutes();
-	ShaderRecompiler::IR::SetComputeIndirectFloors(256, 8);
+	ShaderRecompiler::IR::ConfigureRecompiler();
 	render_context = std::make_unique<RenderContext>(graphic_ctx);
 	LibKernel::Memory::InstallGpuResources(render_context.get());
 	presenter = std::make_unique<Presenter>(*this);

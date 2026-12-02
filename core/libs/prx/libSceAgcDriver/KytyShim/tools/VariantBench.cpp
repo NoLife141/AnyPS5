@@ -15,6 +15,7 @@
 #include <deque>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -23,6 +24,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <zstd.h>
 
@@ -31,11 +33,20 @@ namespace Recompiler = Libs::Graphics::ShaderRecompiler;
 namespace IR         = Recompiler::IR;
 using Spec           = IR::ResourceSpecialization;
 
+int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_bytes,
+                    const std::unordered_map<uint64_t, std::vector<uint32_t>>& code);
+int RunPrepareCoverage(int argc, char** argv);
+int RunKeyCensus(int argc, char** argv);
+
 namespace {
 
 std::vector<uint8_t> ReadAll(const char* path) {
-	std::ifstream in(path, std::ios::binary);
-	return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+	std::ifstream in(path, std::ios::binary | std::ios::ate);
+	const auto size = in.tellg();
+	if (size <= 0 || !in.seekg(0)) return {};
+	std::vector<uint8_t> bytes(static_cast<size_t>(size));
+	if (!in.read(reinterpret_cast<char*>(bytes.data()), size)) return {};
+	return bytes;
 }
 
 std::unordered_map<uint64_t, std::vector<uint32_t>> ReadStore(const std::vector<uint8_t>& store) {
@@ -49,6 +60,7 @@ std::unordered_map<uint64_t, std::vector<uint32_t>> ReadStore(const std::vector<
 		std::memcpy(&packed, store.data() + at + 12, 4);
 		at += 16;
 		if (at + packed > store.size()) break;
+		if (ZSTD_getFrameContentSize(store.data() + at, packed) != words * 4ull) break;
 		std::vector<uint32_t> text(words);
 		if (ZSTD_decompress(text.data(), words * 4ull, store.data() + at, packed) == words * 4ull)
 			code.emplace(digest, std::move(text));
@@ -165,6 +177,11 @@ public:
 	std::optional<std::vector<const IR::ImageResource*>> scalar_roots;
 	std::optional<std::vector<IR::ImageResource>>        table_profiles;
 
+	static bool SameRoot(const IR::ImageResource& root, const IR::ImageResource& request) {
+		auto profile         = request;
+		profile.skip_degamma = root.skip_degamma;
+		return profile == root;
+	}
 	static bool SameProfile(const IR::ImageResource& a, const IR::ImageResource& b) {
 		return a.dimension == b.dimension && a.cube == b.cube && a.depth_compare == b.depth_compare && a.r128 == b.r128 &&
 		       a.mip_mode == b.mip_mode && a.sample_access_only == b.sample_access_only &&
@@ -177,7 +194,9 @@ public:
 				return SameProfile(profile, *request.root);
 			});
 		}
-		return !scalar_roots || std::ranges::find(*scalar_roots, request.root) != scalar_roots->end();
+		return !scalar_roots || std::ranges::any_of(*scalar_roots, [&](const IR::ImageResource* root) {
+			return root == request.root || SameRoot(*root, *request.root);
+		});
 	}
 	uint32_t acquired = 0;
 	uint32_t refused  = 0;
@@ -218,6 +237,17 @@ public:
 		view.slots      = 0x0000006000000000ull + acquired * 0x100000ull;
 		view.slot_count = static_cast<uint32_t>(request.size / 4u);
 		view.kinds      = kinds;
+		return true;
+	}
+	bool AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& view) override {
+		if (mode == HeapMode::Refuse || list.root == nullptr || list.table != nullptr || list.fixed_kinds.empty()) return false;
+		++acquired;
+		view.slots      = 0x0000006000000000ull + acquired * 0x100000ull;
+		view.slot_count = static_cast<uint32_t>(list.values.size() + 1u);
+		return true;
+	}
+	bool NullSlots(IR::ImageHeapView& view) override {
+		view = {.slots = 0x0000005f00000000ull, .slot_count = 1u};
 		return true;
 	}
 	void Reset() { m_kinds.clear(); }
@@ -925,6 +955,13 @@ struct Tally {
 	int                        failed     = 0;
 	int                        missing    = 0;
 	int                        recipes    = 0;
+	size_t                     buffer_recipes_saved = 0;
+	size_t                     buffer_surplus       = 0;
+	size_t                     buffer_recipes_shared = 0;
+	size_t                     buffer_variety        = 0;
+	std::map<std::string, int> buffer_variety_causes;
+	std::map<std::string, int> buffer_causes;
+	size_t                     buffer_image_recipes_saved = 0;
 	int                        exact      = 0;
 	int                        benched    = 0;
 	int                        unbenched  = 0;
@@ -932,7 +969,6 @@ struct Tally {
 	std::map<std::string, int> left_out_waits;
 	std::set<uint64_t>         unbenched_programs;
 	int                        fallbacks  = 0;
-	int                        rebuilt_fallbacks = 0;
 	int                        served_by_fallback = 0;
 	uint64_t                   table_serves = 0, table_descriptors = 0, table_descriptors_max = 0;
 	int                        variants   = 0;
@@ -948,14 +984,41 @@ struct Tally {
 	std::vector<const ManifestModule*>                  dead;
 	std::vector<std::pair<const ManifestModule*, Spec>> normalized;
 	std::vector<ManifestModule>                         fallback_recipes;
+	std::map<std::string, int>                          image_roots;
+	std::map<std::string, int>                          variant_families;
+	std::map<std::string, int>                          kept_roots;
+	std::map<std::string, int>                          kept_programs;
+	std::map<std::string, size_t>                       recipes_if_data;
+	int                                                 image_recipes_before = 0;
+	int                                                 image_recipes_after  = 0;
+	int                                                 runtime_keys         = 0;
+	int                                                 runtime_keys_agree   = 0;
+	std::map<std::string, int>                          runtime_key_differences;
 
 	void Merge(const Tally& other) {
+		runtime_keys += other.runtime_keys;
+		runtime_keys_agree += other.runtime_keys_agree;
+		for (const auto& [kind, count]: other.runtime_key_differences) runtime_key_differences[kind] += count;
+		for (const auto& [kind, count]: other.image_roots) image_roots[kind] += count;
+		for (const auto& [kind, count]: other.kept_roots) kept_roots[kind] += count;
+		for (const auto& [kind, count]: other.variant_families) variant_families[kind] += count;
+		for (const auto& [kind, count]: other.kept_programs) kept_programs[kind] += count;
+		for (const auto& [kind, count]: other.recipes_if_data) recipes_if_data[kind] += count;
+		image_recipes_before += other.image_recipes_before;
+		image_recipes_after += other.image_recipes_after;
 		for (const auto& [kind, count]: other.outcomes) outcomes[kind] += count;
 		for (const auto& [kind, count]: other.differences) differences[kind] += count;
 		translated += other.translated;
 		failed += other.failed;
 		missing += other.missing;
 		recipes += other.recipes;
+		buffer_recipes_saved += other.buffer_recipes_saved;
+		buffer_surplus += other.buffer_surplus;
+		buffer_recipes_shared += other.buffer_recipes_shared;
+		buffer_variety += other.buffer_variety;
+		for (const auto& [kind, count]: other.buffer_variety_causes) buffer_variety_causes[kind] += count;
+		for (const auto& [kind, count]: other.buffer_causes) buffer_causes[kind] += count;
+		buffer_image_recipes_saved += other.buffer_image_recipes_saved;
 		exact += other.exact;
 		benched += other.benched;
 		unbenched += other.unbenched;
@@ -963,7 +1026,6 @@ struct Tally {
 		for (const auto& [kind, count]: other.left_out_waits) left_out_waits[kind] += count;
 		unbenched_programs.insert(other.unbenched_programs.begin(), other.unbenched_programs.end());
 		fallbacks += other.fallbacks;
-		rebuilt_fallbacks += other.rebuilt_fallbacks;
 		served_by_fallback += other.served_by_fallback;
 		table_serves += other.table_serves;
 		table_descriptors += other.table_descriptors;
@@ -1017,11 +1079,9 @@ void ConfigureHeap(const IR::ResourcePlan& plan, const Spec& target, HeapPolicy 
 	for (uint32_t root = 0; root < plan.info.images.size() && root < target.images.size(); ++root) {
 		const auto* source = &plan.descriptor_sources[plan.info.images[root].source];
 		if (!target.images[root].heap || !source->indirect_descriptor) continue;
-		if (source->indirect_descriptor->table_array) {
+		heap.scalar_roots->push_back(&plan.info.images[root]);
+		if (source->indirect_descriptor->table_array)
 			heap.table_profiles->push_back(IR::ImageTableHeapProfile(plan.info.images[root], false));
-		} else {
-			heap.scalar_roots->push_back(&plan.info.images[root]);
-		}
 	}
 }
 
@@ -1479,7 +1539,8 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 			mixed.sampler_word0 |= part.sampler_word0;
 		}
 		std::ranges::sort(names);
-		mixed.family = "mix-" + std::to_string(names.size()) + (all_seen ? "-seen" : "-new");
+		mixed.family = "mix-" + std::to_string(names.size()) + (all_seen ? "-seen" : "-new") +
+		               (mixed.heap == HeapPolicy::Refuse ? "+heap-refuse" : "");
 		for (const auto& name: names) mixed.detail += name + " ";
 		out.push_back(std::move(mixed));
 	}
@@ -1509,9 +1570,94 @@ std::string SpecText(const ManifestModule& recipe, const Spec& specialization) {
 	return out;
 }
 
+std::string BufferSlotClass(const IR::ResourcePlan& plan, uint32_t index) {
+	if (index >= plan.info.buffers.size()) return "child";
+	const auto& base = plan.info.buffers[index];
+	if (base.indirect_root != IR::BufferResource::NoIndirectBuffer || !base.indirect_resources.empty()) return "indirect-root";
+	if (base.source < plan.descriptor_sources.size() && plan.descriptor_sources[base.source].indirect_descriptor)
+		return "indirect-source";
+	if (index >= plan.buffer_vector_access.size() || !plan.buffer_vector_access[index]) return "scalar";
+	if (index < plan.buffer_feeds_descriptors.size() && plan.buffer_feeds_descriptors[index]) return "feeds-descriptors";
+	return "direct";
+}
+
+void CountBufferSurplus(const IR::ResourcePlan& plan, const std::vector<std::pair<uint32_t, Spec>>& all, Tally& tally,
+                        bool ignore_images) {
+	std::vector<std::pair<uint32_t, Spec>> recipes;
+	for (const auto& [cursor, spec]: all) {
+		auto found = std::ranges::find_if(recipes, [&](const auto& seen) {
+			return seen.first == cursor && seen.second.buffers == spec.buffers &&
+			       (ignore_images || (seen.second.images == spec.images && seen.second.samplers == spec.samplers));
+		});
+		if (found == recipes.end()) recipes.emplace_back(cursor, spec);
+	}
+	if (!ignore_images) {
+		bool indirect = false, feeds = false;
+		for (uint32_t i = 0; i < plan.info.buffers.size(); ++i) {
+			const auto slot = BufferSlotClass(plan, i);
+			indirect |= slot == "indirect-root" || slot == "indirect-source";
+			feeds |= slot == "feeds-descriptors";
+		}
+		if (indirect) tally.outcomes["programs-with-indirect-buffers"]++;
+		if (feeds) tally.outcomes["programs-with-vector-descriptor-feeding-buffers"]++;
+		for (const auto& [cursor, spec]: recipes) {
+			if (spec.buffers.size() > plan.info.buffers.size()) tally.outcomes["recipes-with-indirect-children"]++;
+			for (uint32_t i = 0; i < spec.buffers.size(); ++i) {
+				const auto slot = BufferSlotClass(plan, i);
+				if ((spec.buffers[i].packed_stride & IR::RuntimeBufferAddressing) != 0u) tally.outcomes["slots-runtime-" + slot]++;
+				else tally.outcomes["slots-static-" + slot]++;
+			}
+		}
+	}
+	auto& surplus = ignore_images ? tally.buffer_variety : tally.buffer_surplus;
+	auto& causes_out = ignore_images ? tally.buffer_variety_causes : tally.buffer_causes;
+	std::vector<std::vector<const Spec*>> buckets;
+	std::vector<std::pair<uint32_t, const Spec*>> heads;
+	for (const auto& [cursor, spec]: recipes) {
+		auto found = std::ranges::find_if(heads, [&](const auto& head) {
+			return head.first == cursor &&
+			       (ignore_images || (head.second->images == spec.images && head.second->samplers == spec.samplers));
+		});
+		if (found == heads.end()) {
+			heads.emplace_back(cursor, &spec);
+			buckets.push_back({&spec});
+		} else {
+			buckets[static_cast<size_t>(found - heads.begin())].push_back(&spec);
+		}
+	}
+	for (const auto& bucket: buckets) {
+		if (bucket.size() < 2u) continue;
+		surplus += bucket.size() - 1u;
+		std::set<std::string> causes;
+		const auto& first = *bucket.front();
+		for (const auto* spec: bucket) {
+			if (spec->buffers.size() != first.buffers.size()) causes.insert("children-count");
+			const auto count = std::min(spec->buffers.size(), first.buffers.size());
+			for (uint32_t i = 0; i < count; ++i) {
+				const auto& a = first.buffers[i];
+				const auto& b = spec->buffers[i];
+				if (a == b) continue;
+				const auto slot = BufferSlotClass(plan, i);
+				if (a.packed_stride != b.packed_stride) causes.insert(slot + ":packed_stride");
+				if (a.descriptor_format != b.descriptor_format) causes.insert(slot + ":format");
+				if (a.descriptor_swizzle != b.descriptor_swizzle) causes.insert(slot + ":swizzle");
+				if (a.zero_stride_oob != b.zero_stride_oob) causes.insert(slot + ":zero_stride_oob");
+				if (a.scalar_empty != b.scalar_empty) causes.insert(slot + ":scalar_empty");
+				if (a.indirect_root != b.indirect_root) causes.insert(slot + ":indirect_root");
+				if (a.indirect_mapping_offset != b.indirect_mapping_offset) causes.insert(slot + ":mapping_offset");
+				if (a.indirect_search_iterations != b.indirect_search_iterations) causes.insert(slot + ":search_iterations");
+			}
+		}
+		for (const auto& cause: causes) causes_out[cause] += static_cast<int>(bucket.size() - 1u);
+	}
+}
+
 struct Bench {
 	const std::unordered_map<uint64_t, std::vector<uint32_t>>& code;
 	const std::unordered_set<uint64_t>&                         runtime_stride;
+	bool                                                         count_buffer_recipes = false;
+	std::string                                                  emit_recipes;
+	bool                                                         emit_first_only = false;
 	bool                                                         verbose = false;
 	bool                                                         serve   = false;
 	bool                                                         rebuild = false;
@@ -1523,12 +1669,152 @@ struct Bench {
 	bool                                                         leave_one_out     = false;
 	const std::map<uint64_t, std::vector<Spec>>*                 shared_recipes    = nullptr;
 	bool                                                         fresh_fallback    = false;
-	bool                                                         keep_first_fallback = false;
 
 	bool IsShared(uint64_t program, const Spec& spec) const {
 		if (shared_recipes == nullptr) return true;
 		const auto found = shared_recipes->find(program);
 		return found != shared_recipes->end() && std::ranges::find(found->second, spec) != found->second.end();
+	}
+
+	static std::vector<uint8_t> DataImages(const IR::ResourcePlan& plan, const Spec& spec) {
+		return IR::ComputeDataImages(plan, spec);
+	}
+
+	static Spec WithoutDataImages(const IR::ResourcePlan& plan, const Spec& spec, std::string_view also = {}) {
+		const auto roots = plan.info.images.size();
+		const auto data  = DataImages(plan, spec);
+		auto       kept  = spec;
+		kept.images.clear();
+		for (size_t index = 0; index < spec.images.size(); ++index) {
+			const auto root = index < roots ? static_cast<uint32_t>(index) : spec.images[index].indirect_root;
+			if (root < roots && data[root] != 0u) continue;
+			if (root < roots && !also.empty() && (KeptImageClass(plan, root) == also || KeptImageLabel(plan, root) == also)) continue;
+			kept.images.push_back(spec.images[index]);
+		}
+		return kept;
+	}
+
+	static std::string_view KeptImageClass(const IR::ResourcePlan& plan, uint32_t index) {
+		const auto& image  = plan.info.images[index];
+		const auto* source = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
+		if (IR::ComputeHeapImage(plan, index) || IR::ComputeBankImage(plan, index)) return "no-host-view";
+		if (image.atomic) return "atomic";
+		if (image.resource_class == IR::ImageResourceClass::Storage) return "storage";
+		if (image.mip_mode != IR::ImageMipMode::None) return "dynamic-mip";
+		if (source != nullptr && source->indirect_descriptor) return "indirect-form";
+		return "other";
+	}
+
+	static std::string KeptImageLabel(const IR::ResourcePlan& plan, uint32_t index) {
+		return std::string(KeptImageClass(plan, index)) + "[" + KeptImageDetail(plan, index) + "]";
+	}
+
+	static std::string KeptImageDetail(const IR::ResourcePlan& plan, uint32_t index) {
+		const auto& image    = plan.info.images[index];
+		const auto* source   = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
+		const auto* indirect = source != nullptr && source->indirect_descriptor ? &*source->indirect_descriptor : nullptr;
+		std::string detail;
+		const auto  tag = [&](bool hit, std::string_view name) {
+            if (!hit) return;
+            if (!detail.empty()) detail += '+';
+            detail += name;
+		};
+		tag(indirect != nullptr, "indirect");
+		tag(source != nullptr && source->dword_count != 8u, source != nullptr ? fmt::format("dwords{}", source->dword_count) : "");
+		tag(image.r128, "r128");
+		tag(image.depth_compare, "depth");
+		tag(image.mip_mode != IR::ImageMipMode::None, "mip");
+		tag(image.cube, "cube");
+		tag(image.atomic64, "atomic64");
+		tag(image.paired_view != IR::ImageResource::NoIndirectImage, "paired");
+		tag(image.dimension == Recompiler::Decoder::ImageDimension::Unknown, "unknown-dimension");
+		tag(image.resource_class == IR::ImageResourceClass::Sampled && image.written, "written");
+		if (indirect != nullptr) {
+			tag(indirect->selector.has_value(), "selector");
+			tag(indirect->pointer_table.has_value(), "pointer-table");
+			tag(indirect->workgroup_axis != UINT32_MAX, "workgroup-axis");
+			tag(!indirect->table_scalar, "vector-table");
+			tag(indirect->table_array, "table-array");
+			tag(!indirect->sources.empty(), "sources");
+			tag(std::ranges::any_of(plan.info.buffers, [&](const auto& buffer) { return buffer.source == image.source; }),
+			    "shared-buffer");
+			tag(std::ranges::any_of(plan.info.samplers, [&](const auto& sampler) { return sampler.source == image.source; }),
+			    "shared-sampler");
+			tag(std::ranges::any_of(plan.info.images,
+			                        [&](const auto& other) {
+				                        return other.source == image.source &&
+				                               (other.resource_class != IR::ImageResourceClass::Sampled || other.written ||
+				                                other.atomic || other.r128 || other.mip_mode != IR::ImageMipMode::None);
+			                        }) &&
+			        image.resource_class == IR::ImageResourceClass::Sampled,
+			    "shared-image");
+		}
+		return detail.empty() ? "plain" : detail;
+	}
+
+	static void CountImageRoots(const IR::ResourcePlan& plan, const Group& group, Tally& tally) {
+		const auto           roots = plan.info.images.size();
+		std::vector<uint8_t> unviewable(roots, 0u);
+		for (const auto* module: group.recipes) {
+			const auto data = DataImages(plan, module->specialization);
+			for (uint32_t root = 0; root < roots; ++root)
+				unviewable[root] |= data[root] == 0u && (IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root));
+		}
+		const bool keyed = std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(roots)), [&](uint32_t index) {
+			return unviewable[index] != 0u || (!IR::ComputeHeapImage(plan, index) && !IR::ComputeBankImage(plan, index));
+		});
+		if (roots != 0u) ++tally.image_roots["programs-with-images"];
+		if (keyed) ++tally.image_roots["programs-keeping-image-fields"];
+		std::set<std::string_view> classes;
+		for (uint32_t index = 0; index < roots; ++index) {
+			const bool data = IR::ComputeHeapImage(plan, index) || IR::ComputeBankImage(plan, index);
+			if (data && unviewable[index] == 0u) continue;
+			const auto kept_class = KeptImageClass(plan, index);
+			classes.insert(kept_class);
+			++tally.kept_roots[KeptImageLabel(plan, index)];
+			if (g_list)
+				std::printf("kept-image %016llx root %u %s\n", static_cast<unsigned long long>(group.key.program), index,
+				            KeptImageLabel(plan, index).c_str());
+		}
+		for (const auto kept_class: classes) ++tally.kept_programs[std::string(kept_class)];
+		for (uint32_t index = 0; index < roots; ++index)
+			if (unviewable[index] != 0u) ++tally.image_roots["no-host-view"];
+		for (uint32_t index = 0; index < roots; ++index) {
+			const auto& image = plan.info.images[index];
+			const auto* source = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
+			const char* kind = IR::ComputeHeapImage(plan, index)              ? "heap"
+			                   : IR::ComputeBankImage(plan, index)            ? "bank"
+			                   : image.atomic                                 ? "atomic"
+			                   : image.resource_class == IR::ImageResourceClass::Storage ? "storage"
+			                   : image.mip_mode != IR::ImageMipMode::None     ? "dynamic-mip"
+			                   : image.paired_view != IR::ImageResource::NoIndirectImage ? "paired-view"
+			                   : source != nullptr && source->indirect_descriptor ? "indirect-form"
+			                                                                      : "other";
+			++tally.image_roots[kind];
+		}
+		std::vector<IR::ResourceSpecialization> before, after;
+		for (const auto* module: group.recipes) {
+			const auto& spec = module->specialization;
+			auto        kept = WithoutDataImages(plan, spec);
+			for (uint32_t index = 0; index < roots && index < spec.images.size(); ++index) {
+				const auto& image = plan.info.images[index];
+				if (image.resource_class != IR::ImageResourceClass::Storage) continue;
+				const auto& view  = spec.images[index];
+				const auto  stem  = std::string(image.atomic ? "atomic" : "storage");
+				++tally.image_roots[stem + "-recipes"];
+				if (view.conversion_format != Prospero::BufferFormat::kInvalid)
+					++tally.image_roots[stem + "-conversion-" + std::to_string(static_cast<uint32_t>(view.conversion_format))];
+				if (view.shader_swizzle != IR::ShaderImageIdentitySwizzle) ++tally.image_roots[stem + "-swizzled"];
+				if (view.cube) ++tally.image_roots[stem + "-cube"];
+				if (view.dimension != image.dimension) ++tally.image_roots[stem + "-other-dimension"];
+				if (view.mip_count != 1u) ++tally.image_roots[stem + "-mips"];
+				if (view.indirect_root != IR::ImageResource::NoIndirectImage) ++tally.image_roots[stem + "-banked-or-indirect"];
+			}
+			if (std::ranges::find(before, spec) == before.end()) before.push_back(spec);
+			if (std::ranges::find(after, kept) == after.end()) after.push_back(std::move(kept));
+		}
+		tally.image_recipes_before += static_cast<int>(before.size());
+		tally.image_recipes_after += static_cast<int>(after.size());
 	}
 
 	void Run(const Group& group, Tally& tally) const {
@@ -1582,6 +1868,74 @@ struct Bench {
 		auto plan = IR::ExtractResourcePlan(translated_program->program);
 		if (adjust_plan) adjust_plan(plan);
 		++tally.translated;
+		CountImageRoots(plan, group, tally);
+		if (count_buffer_recipes) {
+			using Recipe = std::pair<uint32_t, Spec>;
+			std::vector<Recipe> before;
+			std::vector<Recipe> after;
+			std::vector<Recipe> full;
+			std::vector<Recipe> combined;
+			std::vector<std::string> classes {"atomic", "storage", "dynamic-mip", "indirect-form", "no-host-view", "other"};
+			for (uint32_t root = 0; root < plan.info.images.size(); ++root) {
+				if ((IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root))) continue;
+				auto label = KeptImageLabel(plan, root);
+				if (std::ranges::find(classes, label) == classes.end()) classes.push_back(std::move(label));
+			}
+			std::vector<std::vector<Recipe>> combined_without(classes.size());
+			for (const auto* recipe: group.recipes) {
+				Recipe shape {recipe->push_data_cursor, recipe->specialization};
+				if (std::ranges::find(before, shape) == before.end()) before.push_back(shape);
+				if (IR::ResourceSpecializationFits(translated_program->program, shape.second))
+					IR::ReadComputeBufferAddressesAtRunTime(plan, shape.second);
+				Recipe without_images {shape.first, WithoutDataImages(plan, shape.second)};
+				if (std::ranges::find(combined, without_images) == combined.end()) combined.push_back(std::move(without_images));
+				for (size_t kind = 0; kind < classes.size(); ++kind) {
+					Recipe without_class {shape.first, WithoutDataImages(plan, shape.second, classes[kind])};
+					auto&  list = combined_without[kind];
+					if (std::ranges::find(list, without_class) == list.end()) list.push_back(std::move(without_class));
+				}
+				if (std::ranges::find(after, shape) == after.end()) after.push_back(shape);
+				if (IR::ResourceSpecializationFits(translated_program->program, recipe->specialization)) {
+					shape.second = recipe->specialization;
+					NormalizeManifestSpecialization(*recipe, plan, runtime_stride.contains(key.program), shape.second);
+				}
+				if (std::ranges::find(full, shape) == full.end()) full.push_back(std::move(shape));
+			}
+			tally.buffer_recipes_saved += before.size() - after.size();
+			tally.buffer_recipes_shared += after.size() - full.size();
+			CountBufferSurplus(plan, full, tally, false);
+			CountBufferSurplus(plan, full, tally, true);
+			if (!emit_recipes.empty()) {
+				auto emit_options = StageCompileOptions(input, 32u);
+				emit_options.shader_hash                 = key.program;
+				emit_options.user_data                   = user_data;
+				emit_options.native_ray_tracing          = true;
+				emit_options.dump_ir                     = false;
+				emit_options.runtime_buffer_descriptors  = first.runtime_buffers;
+				emit_options.runtime_sampler_descriptors = first.runtime_samplers;
+				const auto& decoded = kept_source->linked ? kept_source->linked->decoded : kept_source->decoded;
+				for (uint32_t n = 0; n < (emit_first_only ? std::min<size_t>(full.size(), 1u) : full.size()); ++n) {
+					if (!IR::ResourceSpecializationFits(translated_program->program, full[n].second)) continue;
+					auto copy = Recompiler::TranslateProgram(decoded, emit_options);
+					const auto result = Recompiler::CompileProgram(std::move(copy), emit_options, full[n].second, full[n].first);
+					if (result.spirv.empty()) {
+						tally.outcomes["emit-failed"]++;
+						continue;
+					}
+					std::ofstream out(emit_recipes + "/" + fmt::format("{:016x}.u{}.c{}.{}", key.program, key.user_data,
+					                                                  key.function_code.size(), n) + ".spv",
+					                  std::ios::binary);
+					out.write(reinterpret_cast<const char*>(result.spirv.data()),
+					          static_cast<std::streamsize>(result.spirv.size() * 4u));
+					tally.outcomes["emitted"]++;
+					tally.generated += result.spirv.size();
+				}
+			}
+			tally.buffer_image_recipes_saved += before.size() - combined.size();
+			for (size_t kind = 0; kind < classes.size(); ++kind)
+				tally.recipes_if_data[classes[kind]] += combined.size() - combined_without[kind].size();
+			return;
+		}
 		if (verbose) {
 			for (uint32_t b = 0; b < plan.control_flow.size(); ++b) {
 				const auto& block = plan.control_flow[b];
@@ -1615,6 +1969,7 @@ struct Bench {
 		std::vector<std::tuple<Spec, uint32_t, const ManifestModule*>> every;
 		std::vector<Spec>                                              shared_ready;
 		std::vector<Spec>                                              unreproduced;
+		bool                                                           emitted_all = false;
 		for (const auto* recipe: group.recipes) {
 			++tally.recipes;
 			if (!IR::ResourceSpecializationFits(translated_program->program, recipe->specialization)) {
@@ -1652,25 +2007,15 @@ struct Bench {
 			uint32_t    unresolved   = 0;
 			bool        materialized = false;
 			Spec        natural;
+			Spec        game_key;
+			bool        game_keyed     = false;
 			uint32_t    chosen_entries = 0;
 			IR::ResourceSnapshot kept;
 			std::vector<Placement> kept_placements;
 			for (const auto entries: sizes) {
 				Dispatch dispatch;
 				Composer composer {.plan = plan, .runtime_stride = stride_at_run_time, .table_entries = entries};
-				heap.Reset();
-				heap.mode = HeapMode::Accept;
-				heap.scalar_roots.emplace();
-				heap.table_profiles.emplace();
-				for (uint32_t root = 0; root < plan.info.images.size() && root < expected.images.size(); ++root) {
-					const auto* source = &plan.descriptor_sources[plan.info.images[root].source];
-					if (!expected.images[root].heap || !source->indirect_descriptor) continue;
-					if (source->indirect_descriptor->table_array) {
-						heap.table_profiles->push_back(IR::ImageTableHeapProfile(plan.info.images[root], false));
-					} else {
-						heap.scalar_roots->push_back(&plan.info.images[root]);
-					}
-				}
+				ConfigureHeap(plan, expected, HeapPolicy::Recipe, heap);
 				IR::SrtRuntime runtime {.read_specialization_memory = ReadGuest, .image_heap = &heap,
 				                        .runtime_stride = stride_at_run_time};
 				if (!composer.Compose(dispatch, expected, runtime)) {
@@ -1683,6 +2028,15 @@ struct Bench {
 				IR::ResourceSnapshot snapshot;
 				Spec                 attempt;
 				const bool done = IR::MaterializeResources(plan, runtime, snapshot, attempt);
+				auto       game = runtime;
+				game.runtime_compute_buffer_addresses = true;
+				IR::ResourceSnapshot game_snapshot;
+				Spec                 game_attempt;
+				auto       recorded_roots    = std::exchange(heap.scalar_roots, std::nullopt);
+				auto       recorded_profiles = std::exchange(heap.table_profiles, std::nullopt);
+				const bool game_done = done && IR::MaterializeResources(plan, game, game_snapshot, game_attempt);
+				heap.scalar_roots    = std::move(recorded_roots);
+				heap.table_profiles  = std::move(recorded_profiles);
 				t_guest = nullptr;
 				if (g_trace)
 					std::fprintf(stderr, "entries %u materialized %d difference %s\n", entries, done ? 1 : 0,
@@ -1696,6 +2050,8 @@ struct Bench {
 					kept            = snapshot;
 					kept_placements = dispatch.placements;
 					natural      = std::move(attempt);
+					game_key     = std::move(game_attempt);
+					game_keyed   = game_done;
 					unresolved   = dispatch.unresolved;
 					materialized = true;
 					failure.clear();
@@ -1706,6 +2062,32 @@ struct Bench {
 				tally.outcomes[failure]++;
 				if (g_list) std::printf("failed %016llx %s\n", static_cast<unsigned long long>(key.program), failure.c_str());
 				continue;
+			}
+			if (g_spirv_all && !emitted_all) emitted_all = emit(natural, "all") != 0u;
+			{
+				const auto& runtime_key  = game_key;
+				auto        recorded_key = expected;
+				std::string refusal;
+				++tally.runtime_keys;
+				if (!game_keyed) {
+					tally.runtime_key_differences[(calls ? "calls " : "") + std::string("run-time key not materialized")]++;
+				} else if (!ResolveManifestSpecialization(*recipe, translated_program->program, plan, recorded_key, refusal)) {
+					tally.runtime_key_differences[(calls ? "calls " : "") + std::string("recorded recipe refused: ") + refusal]++;
+				} else if (runtime_key == recorded_key) {
+					++tally.runtime_keys_agree;
+				} else {
+					const auto difference = DescribeDifference(runtime_key, recorded_key);
+					tally.runtime_key_differences[(calls ? "calls " : "") + difference]++;
+					if (g_list) {
+						const bool kept = std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(plan.info.images.size())),
+						                                      [&](uint32_t root) {
+							                                      return !IR::ComputeHeapImage(plan, root) &&
+							                                             !IR::ComputeBankImage(plan, root);
+						                                      });
+						std::printf("runtime-key-differs %016llx %s%s%s\n", static_cast<unsigned long long>(key.program),
+						            difference.c_str(), kept ? " keeps-image-fields" : "", calls ? " calls" : "");
+					}
+				}
 			}
 			if (natural == expected) {
 				++tally.exact;
@@ -1856,12 +2238,6 @@ struct Bench {
 				}
 			}
 		}
-		if (g_spirv_all && !spirv_dir.empty()) {
-			Realized first;
-			const auto& [first_base, first_entries, first_recipe] = bases.front();
-			const Mutation original {.family = "base", .target = first_base, .entries = first_entries};
-			if (Realize(plan, stride_at_run_time, original, first)) emit(first.natural, "all");
-		}
 		if (g_trace) {
 			for (const auto& mem: plan.memory_info) {
 				if (mem.kind != IR::ResourceKind::Buffer || !mem.formatted) continue;
@@ -1907,24 +2283,10 @@ struct Bench {
 					continue;
 				}
 				++tally.variants;
+				++tally.variant_families[mutation.family];
 				for (uint32_t scenario = 0; scenario < 3; ++scenario) {
 					const auto verdict = Serve(plan, scenario == 0 ? ready : with_fallback, scenario == 0 ? SIZE_MAX : fallback,
 					                           scenario == 1, calls, realized);
-					if (scenario == 1 && fresh_fallback && !keep_first_fallback && verdict.kind == "ATTENTE" && fallback != SIZE_MAX &&
-					    IR::FallbackRoomExceeded(plan, with_fallback[fallback], realized.natural)) {
-						std::vector<const Spec*> recorded;
-						for (const auto& spec: ready) recorded.push_back(&spec);
-						recorded.push_back(&realized.natural);
-						IR::ResourceSnapshot rebuilt_snapshot;
-						Spec                 rebuilt;
-						t_guest          = &realized.dispatch.guest;
-						const bool built = IR::MaterializeFallbackResources(plan, realized.runtime, rebuilt_snapshot, rebuilt, recorded);
-						t_guest          = nullptr;
-						if (built) {
-							with_fallback[fallback] = std::move(rebuilt);
-							tally.rebuilt_fallbacks++;
-						}
-					}
 					tally.verdicts[scenario][verdict.kind]++;
 					if (scenario == 1 && verdict.table_descriptors != 0u) {
 						tally.table_serves++;
@@ -1999,7 +2361,7 @@ int SelfTest(uint32_t threads) {
 		std::fprintf(stderr, "FAILED: %s\n", what.c_str());
 		++failures;
 	};
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	IR::SetSrtWalkerGuestMemory({.page = WalkerPage, .read = WalkerRead});
 	ShaderComputeInputInfo info {};
 	info.wave_size          = 64;
@@ -2063,24 +2425,35 @@ int SelfTest(uint32_t threads) {
 		return module;
 	};
 	std::vector<ManifestModule> modules;
-	modules.push_back(record(TablesProgram, 3u, false, 3u));
-	modules.push_back(record(TablesProgram, 300u, false, 3u));
+	modules.push_back(record(TablesProgram, 3u, true, 3u));
+	modules.push_back(record(TablesProgram, 300u, true, 3u));
 	modules.push_back(record(TablesProgram, 3u, true, 3u));
 	modules.push_back(record(HeapProgram, 3u, true, 3u));
-	modules.push_back(record(TableOnlyProgram, 3u, false, 3u));
+	const auto refused = record(TableOnlyProgram, 3u, false, 3u);
 	if (g_trace) {
 		for (const auto& module: modules) std::fprintf(stderr, "recipe%s\n", SpecText(module, module.specialization).c_str());
+		std::fprintf(stderr, "refused recipe%s\n", SpecText(refused, refused.specialization).c_str());
 		for (uint32_t i = 0; i < plan.info.images.size(); ++i)
 			std::fprintf(stderr, "image %u kind %s\n", i, plan.descriptor_sources[plan.info.images[i].source].indirect_descriptor ? IndirectKind(plan, plan.info.images[i].source).c_str() : "direct");
 	}
-	check(modules[0].specialization.images[0].table_capacity == 256u && modules[1].specialization.images[0].table_capacity == 512u,
-	      "the two table recipes record two capacity tiers");
-	check(modules[2].specialization.images[0].heap && modules[3].specialization.images[0].heap,
-	      "the heap recipes record the heap form");
-	std::unordered_set<uint64_t> runtime_stride {TablesProgram, HeapProgram, TableOnlyProgram};
-	std::vector<Group> groups(3);
+	check(std::ranges::all_of(modules,
+	                          [](const ManifestModule& module) {
+		                          return !module.specialization.images.empty() && module.specialization.images[0].heap &&
+		                                 module.specialization.images[0].table_capacity == 0u;
+	                          }),
+	      "every table recipe recorded while the heap accepts takes the heap form, without a capacity tier");
+	check(std::ranges::all_of(modules,
+	                          [&](const ManifestModule& module) {
+		                          return module.specialization == modules.front().specialization;
+	                          }),
+	      "table size and table contents leave one module");
+	check(!refused.specialization.images.empty() && !refused.specialization.images[0].heap &&
+	          refused.specialization.images[0].table_capacity != 0u,
+	      "a table the heap refuses takes the exact path with its descriptors, not a null heap slot");
+	std::unordered_set<uint64_t> runtime_stride {TablesProgram, HeapProgram};
+	std::vector<Group> groups(2);
 	for (const auto& module: modules) {
-		auto& group = groups[module.code_hash == TablesProgram ? 0 : module.code_hash == HeapProgram ? 1 : 2];
+		auto& group = groups[module.code_hash == TablesProgram ? 0 : 1];
 		group.key   = {.program = module.ProgramHash(), .user_data = module.user_data_count};
 		BuildStageStaticKey(std::get<ShaderComputeInputInfo>(module.input), group.key.static_state);
 		group.recipes.push_back(&module);
@@ -2089,34 +2462,46 @@ int SelfTest(uint32_t threads) {
 	                   .bases_per_program = 1};
 	Tally tables;
 	Tally heap_only;
-	Tally table_only;
 	bench.Run(groups[0], tables);
 	bench.Run(groups[1], heap_only);
-	bench.Run(groups[2], table_only);
-	check(tables.recipes == 3 && tables.exact == 3 && heap_only.exact == 1, "every synthetic recipe is reproduced exactly");
-	check(tables.served_by_fallback == 1 && heap_only.served_by_fallback == 1 && table_only.served_by_fallback == 1,
-	      "each program has a fallback variant, built or already recorded");
-	check(heap_only.fallbacks == 1, "the fallback variant of the heap program is a new module");
-	if (g_trace) std::fprintf(stderr, "generated %zu/%zu variants %d/%d\n", tables.generated, heap_only.generated, tables.variants, heap_only.variants);
-	check(tables.generated > 10 && tables.variants >= 2 && heap_only.variants >= 2, "the bench produces varied dispatches");
-	const auto waits = [](const Tally& tally, uint32_t scenario, std::string_view family) {
-		const auto found = tally.waits[scenario].find(std::string(family));
-		return found == tally.waits[scenario].end() ? 0 : found->second.variants;
-	};
-	check(waits(heap_only, 0, "heap-refuse") == 1, "without a fallback, a refused heap makes the heap-only program wait");
-	check(waits(heap_only, 1, "heap-refuse") == 0, "the fallback variant serves the dispatch the heap refuses");
-	check(waits(heap_only, 2, "heap-refuse") == 1, "a fallback variant still compiling does not serve, the dispatch waits");
-	check(waits(tables, 1, "table-slots-seen") == 0 && waits(tables, 1, "heap-refuse") == 0 &&
-	          waits(tables, 1, "heap-accept") == 0,
-	      "with the fallback, no recorded table capacity and no heap state makes the table program wait");
-	check(waits(tables, 1, "table-slots-more") == 0, "the fallback keeps a capacity tier of room");
-	if (g_trace) std::fprintf(stderr, "table only: exact %d fallbacks %d variants %d\n", table_only.exact, table_only.fallbacks, table_only.variants);
-	check(table_only.exact == 1 && table_only.fallbacks == 1,
-	      "a program reached only through image tables gets a fallback variant");
-	check(waits(table_only, 0, "table-slots-more") >= 1 && waits(table_only, 1, "table-slots-more") == 0,
-	      "the fallback of a table-only program serves a table one capacity tier larger");
+	const std::array<const Tally*, 2> tallies {&tables, &heap_only};
+	check(tables.recipes == 3 && tables.exact == 3 && heap_only.recipes == 1 && heap_only.exact == 1,
+	      "every synthetic recipe is reproduced exactly");
+	const auto refusing = [](const std::string& family) { return family.find("heap-refuse") != std::string::npos; };
+	if (g_trace) {
+		for (const auto* tally: tallies) {
+			std::fprintf(stderr, "generated %zu variants %d fallbacks %d served by fallback %d; without effect:", tally->generated,
+			             tally->variants, tally->fallbacks, tally->served_by_fallback);
+			for (const auto& [family, count]: tally->no_effect) std::fprintf(stderr, " %s %d", family.c_str(), count);
+			std::fprintf(stderr, "; not realized:");
+			for (const auto& [family, count]: tally->unrealized) std::fprintf(stderr, " %s %d", family.c_str(), count);
+			std::fprintf(stderr, "\n");
+		}
+	}
+	check(std::ranges::all_of(tallies, [](const Tally* tally) { return tally->generated > 10; }),
+	      "the bench produces varied dispatches");
+	check(std::ranges::all_of(tallies,
+	                          [](const Tally* tally) {
+		                          return tally->no_effect.contains("heap-accept") && tally->variant_families.contains("heap-refuse");
+	                          }),
+	      "the heap accepting the table leaves the module unchanged, the heap refusing it takes the exact path");
+	check(std::ranges::all_of(tallies,
+	                          [&](const Tally* tally) {
+		                          return std::ranges::all_of(tally->variant_families,
+		                                                     [&](const auto& family) { return refusing(family.first); });
+	                          }),
+	      "no change of image descriptors or table size makes another module, only a refusing heap does");
+	check(std::ranges::all_of(tallies, [](const Tally* tally) { return tally->fallbacks == 0 && tally->served_by_fallback == 0; }),
+	      "no program needs a fallback variant");
+	check(std::ranges::all_of(tallies,
+	                          [&](const Tally* tally) {
+		                          return std::ranges::all_of(tally->waits, [&](const auto& waits) {
+			                          return std::ranges::all_of(waits, [&](const auto& family) { return refusing(family.first); });
+		                          });
+	                          }),
+	      "no dispatch waits for a module, with or without a fallback, unless the heap refuses its table");
 	for (uint32_t scenario = 0; scenario < 3; ++scenario) {
-		for (const auto* tally: {&tables, &heap_only, &table_only}) {
+		for (const auto* tally: tallies) {
 			for (const auto& [family, stats]: tally->waits[scenario]) {
 				std::printf("scenario %u %s waits %d (%s)\n", scenario, family.c_str(), stats.variants,
 				            stats.refusals.empty() ? "" : stats.refusals.begin()->first.c_str());
@@ -2132,13 +2517,32 @@ int SelfTest(uint32_t threads) {
 
 int main(int argc, char** argv) {
 	if (argc >= 2 && std::string_view(argv[1]) == "--self-test") return SelfTest(1);
+	if (argc >= 2 && std::string_view(argv[1]) == "--dry-run") {
+		if (argc < 5) {
+			std::fprintf(stderr, "usage: kyty_variant_bench --dry-run MANIFEST CODE REFERENCE.shaders "
+			                     "[--history LOG]... [--threads N] [--cold] [--table-limit N] "
+			                     "[--sampler-limit N] [--rt-oracle N] [--rt-emulation] [--no-native-rt] [--spirv DIR]\n");
+			return 2;
+		}
+		return RunShaderDryRun(argc, argv, ReadAll(argv[2]), ReadStore(ReadAll(argv[3])));
+	}
+	if (argc >= 2 && std::string_view(argv[1]) == "--prepare-coverage") return RunPrepareCoverage(argc, argv);
+	if (argc >= 2 && std::string_view(argv[1]) == "--census") {
+		IR::SetSrtWalkerGuestMemory({.page = WalkerPage, .read = WalkerRead});
+		return RunKeyCensus(argc, argv);
+	}
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N]\n");
+		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N] [--count-buffer-recipes] [--emit-recipes dir [--largest N] [--first-recipe] [--programs list]]\n");
 		return 2;
 	}
 	uint64_t only    = 0;
 	uint32_t threads = 1;
 	bool     serve   = false;
+	bool     count_buffer_recipes = false;
+	std::string emit_recipes;
+	std::unordered_set<uint64_t> programs;
+	size_t      largest = 0;
+	bool        first_recipe = false;
 	size_t   bases   = 3;
 	std::string rebuild;
 	std::string spirv;
@@ -2146,7 +2550,6 @@ int main(int argc, char** argv) {
 	bool        gate_seen     = false;
 	bool        leave_one_out = false;
 	bool        fresh_fallback = false;
-	bool        keep_first_fallback = false;
 	std::string against;
 	uint32_t    gate_scenario = 1;
 	std::string baseline;
@@ -2159,6 +2562,20 @@ int main(int argc, char** argv) {
 		if (arg == "--program" && i + 1 < argc) only = std::stoull(argv[++i], nullptr, 16);
 		else if (arg == "--threads" && i + 1 < argc) threads = static_cast<uint32_t>(std::stoul(argv[++i]));
 		else if (arg == "--serve") serve = true;
+		else if (arg == "--count-buffer-recipes") count_buffer_recipes = true;
+		else if (arg == "--emit-recipes" && i + 1 < argc) {
+			count_buffer_recipes = true;
+			emit_recipes         = argv[++i];
+		} else if (arg == "--largest" && i + 1 < argc) {
+			largest = std::stoul(argv[++i]);
+		} else if (arg == "--first-recipe") {
+			first_recipe = true;
+		} else if (arg == "--programs" && i + 1 < argc) {
+			std::ifstream list(argv[++i]);
+			std::string   line;
+			while (std::getline(list, line))
+				if (!line.empty()) programs.insert(std::stoull(line, nullptr, 16));
+		}
 		else if (arg == "--bases" && i + 1 < argc) bases = std::stoul(argv[++i]);
 		else if (arg == "--rebuild" && i + 1 < argc) rebuild = argv[++i];
 		else if (arg == "--spirv" && i + 1 < argc) spirv = argv[++i];
@@ -2166,7 +2583,6 @@ int main(int argc, char** argv) {
 		else if (arg == "--gate-seen") gate_seen = true;
 		else if (arg == "--leave-one-out") leave_one_out = true;
 		else if (arg == "--fresh-fallback") fresh_fallback = true;
-		else if (arg == "--keep-first-fallback") keep_first_fallback = true;
 		else if (arg == "--runtime-tables") IR::SetRuntimeImageTableLimit(RuntimeTableDescriptors);
 		else if (arg == "--heap-candidates" && i + 1 < argc) g_heap_candidates = static_cast<uint32_t>(std::stoul(argv[++i]));
 		else if (arg == "--against" && i + 1 < argc) against = argv[++i];
@@ -2177,7 +2593,7 @@ int main(int argc, char** argv) {
 		else if (arg == "--max-unbenched" && i + 1 < argc) max_unbenched = std::stoi(argv[++i]);
 		else if (arg == "--gate-scenario" && i + 1 < argc) gate_scenario = std::min<uint32_t>(std::stoul(argv[++i]), 2u);
 	}
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	IR::SetSrtWalkerGuestMemory({.page = WalkerPage, .read = WalkerRead});
 	const auto manifest_bytes = ReadAll(argv[1]);
 	const auto code           = ReadStore(ReadAll(argv[2]));
@@ -2199,10 +2615,22 @@ int main(int argc, char** argv) {
 		for (const auto& module: reference.modules)
 			if (module.stage == ShaderType::Compute) shared[module.ProgramHash()].push_back(module.specialization);
 	}
+	if (largest != 0u) {
+		std::vector<std::pair<size_t, uint64_t>> sizes;
+		std::unordered_set<uint64_t>             seen;
+		for (const auto& module: manifest.modules) {
+			if (module.stage != ShaderType::Compute || !seen.insert(module.ProgramHash()).second) continue;
+			const auto found = code.find(module.code_hash);
+			if (found != code.end()) sizes.emplace_back(found->second.size(), module.ProgramHash());
+		}
+		std::ranges::sort(sizes, std::greater {});
+		for (size_t i = 0; i < sizes.size() && programs.size() < largest; ++i) programs.insert(sizes[i].second);
+	}
 	std::map<GroupKey, Group> grouped;
 	for (const auto& module: manifest.modules) {
 		if (module.stage != ShaderType::Compute) continue;
 		if (only != 0u && module.ProgramHash() != only) continue;
+		if (!programs.empty() && !programs.contains(module.ProgramHash())) continue;
 		const auto& input = std::get<ShaderComputeInputInfo>(module.input);
 		GroupKey key {.program = module.ProgramHash(), .user_data = module.user_data_count,
 		              .runtime_buffers = module.runtime_buffers, .runtime_samplers = module.runtime_samplers,
@@ -2233,11 +2661,12 @@ int main(int argc, char** argv) {
 		            "depend on the queue and keep two keys\n", recorded_async, both, kept);
 	}
 	std::printf("modules %zu skipped %u compute groups %zu\n", manifest.modules.size(), skipped, groups.size());
-	const Bench           bench {.code = code, .runtime_stride = runtime_stride, .verbose = only != 0u && !serve,
+	const Bench           bench {.code = code, .runtime_stride = runtime_stride,
+	                             .count_buffer_recipes = count_buffer_recipes, .emit_recipes = emit_recipes, .emit_first_only = first_recipe, .verbose = only != 0u && !serve,
 	                             .serve = serve || !rebuild.empty() || !spirv.empty(), .rebuild = !rebuild.empty(),
 	                             .vary = serve, .spirv_dir = spirv, .bases_per_program = bases,
 	                             .leave_one_out = leave_one_out, .shared_recipes = against.empty() ? nullptr : &shared,
-	                             .fresh_fallback = fresh_fallback, .keep_first_fallback = keep_first_fallback};
+	                             .fresh_fallback = fresh_fallback};
 	std::atomic<size_t>   next {0};
 	std::vector<Tally>    tallies(std::max(threads, 1u));
 	std::vector<std::thread> workers;
@@ -2249,9 +2678,54 @@ int main(int argc, char** argv) {
 	for (auto& worker: workers) worker.join();
 	Tally total;
 	for (const auto& tally: tallies) total.Merge(tally);
+	if (count_buffer_recipes) {
+		const size_t before = std::accumulate(groups.begin(), groups.end(), size_t {0},
+		    [](size_t count, const Group* group) { return count + group->recipes.size(); });
+		std::printf("compute recipes %zu -> %zu across %zu groups (%d translated, %d failed, %d missing code)\n",
+		            before, before - total.buffer_recipes_saved, groups.size(), total.translated, total.failed, total.missing);
+		std::printf("with run-time strides and shared empty buffers %zu; buffer-induced surplus %zu\n",
+		            before - total.buffer_recipes_saved - total.buffer_recipes_shared, total.buffer_surplus);
+		for (const auto& [kind, count]: total.outcomes) std::printf("%6d %s\n", count, kind.c_str());
+		if (!emit_recipes.empty()) std::printf("emitted words %zu\n", total.generated);
+		std::vector<std::pair<int, std::string>> causes;
+		for (const auto& [kind, count]: total.buffer_causes) causes.emplace_back(count, kind);
+		std::ranges::sort(causes, std::greater {});
+		for (const auto& [count, kind]: causes) std::printf("%6d %s\n", count, kind.c_str());
+		std::printf("buffer variety with images and samplers ignored %zu\n", total.buffer_variety);
+		causes.clear();
+		for (const auto& [kind, count]: total.buffer_variety_causes) causes.emplace_back(count, kind);
+		std::ranges::sort(causes, std::greater {});
+		for (const auto& [count, kind]: causes) std::printf("%6d %s\n", count, kind.c_str());
+		std::printf("compute recipes with heap and bank images left out of the key %zu -> %zu; %d of %d programs with images keep image fields\n",
+		            before, before - total.buffer_image_recipes_saved, total.image_roots["programs-keeping-image-fields"],
+		            total.image_roots["programs-with-images"]);
+		std::printf("compute image roots:");
+		for (const auto& [kind, count]: total.image_roots) std::printf(" %s %d", kind.c_str(), count);
+		std::printf("\n");
+		std::printf("programs keeping image fields, by reason:");
+		for (const auto& [kind, count]: total.kept_programs) std::printf(" %s %d", kind.c_str(), count);
+		std::printf("\nrecipes saved if a reason became data:");
+		for (const auto& [kind, count]: total.recipes_if_data)
+			if (kind.find('[') == std::string::npos) std::printf(" %s %zu", kind.c_str(), count);
+		std::printf("\nimage roots kept in the key, and recipes saved if they became data:\n");
+		for (const auto& [kind, count]: total.kept_roots) std::printf("%6d %6zu %s\n", count, total.recipes_if_data[kind], kind.c_str());
+		return 0;
+	}
 	std::printf("translated %d failed %d missing code %d recipes %d exact %d\n", total.translated, total.failed,
 	            total.missing, total.recipes, total.exact);
+	std::printf("compute image roots:");
+	for (const auto& [kind, count]: total.image_roots) std::printf(" %s %d", kind.c_str(), count);
+	std::printf("; distinct recipes %d, with heap and bank images left out of the key %d\n", total.image_recipes_before,
+	            total.image_recipes_after);
 	for (const auto& [kind, count]: total.outcomes) std::printf("%6d %s\n", count, kind.c_str());
+	std::printf("recorded recipes normalized to the run-time key: %d of %d equal the key materialized from their "
+	            "descriptors\n", total.runtime_keys_agree, total.runtime_keys);
+	{
+		std::vector<std::pair<int, std::string>> ranked;
+		for (const auto& [kind, count]: total.runtime_key_differences) ranked.emplace_back(count, kind);
+		std::ranges::sort(ranked, std::greater {});
+		for (const auto& [count, kind]: ranked) std::printf("%6d run-time key differs: %s\n", count, kind.c_str());
+	}
 	std::printf("differences:\n");
 	std::vector<std::pair<int, std::string>> sorted;
 	for (const auto& [kind, count]: total.differences) sorted.emplace_back(count, kind);
@@ -2364,7 +2838,6 @@ int main(int argc, char** argv) {
 		unknown("truncated", static_cast<int>(total.truncated), "mutation beyond the per-program limit", {});
 	}
 	std::printf("unbenched programs count %d waits each, %d in all\n", per_program, total.unbenched * per_program);
-	if (fresh_fallback) std::printf("fallbacks rebuilt when a dispatch exceeded their room: %d\n", total.rebuilt_fallbacks);
 	if (total.table_serves != 0u) {
 		std::printf("scenario 1: %llu dispatches served by a fallback with image tables write %.0f table descriptors each on "
 		            "average, %llu at most\n",

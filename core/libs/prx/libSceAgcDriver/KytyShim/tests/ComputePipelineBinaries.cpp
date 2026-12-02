@@ -350,6 +350,7 @@ void RebuildApplicationCache(GraphicContext& graphics, Dispatcher& dispatcher, c
 void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module, const fs::path& path,
                  const std::vector<char>& bytes, const std::string& what, uint32_t seed) {
 	WriteFile(path, bytes);
+	if (what != "corrupted") Check(!ComputePipelineOnDisk(graphics, module), "a " + what + " file was found on disk");
 	PipelineCache::Pipeline pipeline;
 	Check(!Restore(graphics, pipeline, module), "a " + what + " file was restored");
 	Check(!pipeline.pipeline, "a refused " + what + " file left a pipeline behind");
@@ -366,6 +367,7 @@ void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderM
 int RunFallbackOnly(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& big, const fs::path& directory) {
 	PipelineCache::Pipeline pipeline;
 	Check(!Restore(graphics, pipeline, big), "a lookup without binaries or a Vulkan pipeline cache succeeded");
+	Check(!ComputePipelineOnDisk(graphics, big), "a binary was found on disk without the extensions");
 	Destroy(graphics, pipeline);
 	Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
 	      "the large pipeline was not created without binaries");
@@ -504,6 +506,11 @@ int Run(GraphicContext& graphics) {
 			            std::to_string(files.temporary) + " temporary files");
 			const auto path      = files.last;
 			const auto file_size = fs::file_size(path);
+			const auto captured  = fs::last_write_time(path);
+			Check(ComputePipelineOnDisk(graphics, big), "the binary of the large pipeline was not found on disk");
+			Check(!ComputePipelineOnDisk(graphics, small), "a binary was found on disk for a pipeline never created");
+			Check(ListFiles(directory).binaries == 1 && fs::last_write_time(path) == captured,
+			      "a probe of the binaries wrote a file");
 
 			const auto restore_started = std::chrono::steady_clock::now();
 			Check(Restore(graphics, pipeline, big), "the large pipeline was not restored from its binary");
@@ -520,16 +527,31 @@ int Run(GraphicContext& graphics) {
 			      "a full creation with a valid binary failed");
 			Destroy(graphics, pipeline);
 			Check(fs::last_write_time(path) == stored_time, "a full creation compiled although a valid binary exists");
+			{
+				PipelineCache::Pipeline cross_pipeline;
+				vk::Result              cross_result = vk::Result::eErrorUnknown;
+				std::thread             worker([&] {
+					cross_result = Create(graphics, cross_pipeline, big, ComputePipelineCacheMode::Full);
+				});
+				worker.join();
+				Check(cross_result == vk::Result::eSuccess, "cross-thread full creation with a valid binary failed");
+				if (cross_result == vk::Result::eSuccess) {
+					Check(dispatcher.Run(cross_pipeline, 19u) == Expected(19u, BigSteps),
+					      "the cross-thread restored pipeline computes a wrong value");
+				}
+				Destroy(graphics, cross_pipeline);
+				Check(fs::last_write_time(path) == stored_time,
+				      "cross-thread full creation compiled although a valid binary exists");
+			}
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::KnownMiss) == vk::Result::eSuccess,
 			      "a creation for a known miss failed");
 			Destroy(graphics, pipeline);
 			Check(fs::last_write_time(path) != stored_time, "a creation for a known miss read the binary instead of compiling");
 
 			const auto valid = ReadFile(path);
-			Require(valid.size() > HeaderSize, "the binary file has no payload when written again");
-			Check(Restore(graphics, pipeline, big), "the rewritten binary is not restored");
-			Check(dispatcher.Run(pipeline, 12u) == Expected(12u, BigSteps),
-			      "the pipeline restored from the rewritten binary computes a wrong value");
+			Require(valid.size() > HeaderSize, "the binary file written again is empty or truncated");
+			Require(Restore(graphics, pipeline, big), "the binary file written again was not restored");
+			Check(dispatcher.Run(pipeline, 11u) == Expected(11u, BigSteps), "the pipeline written again computes a wrong value");
 			Destroy(graphics, pipeline);
 			auto flipped = valid;
 			flipped.back() = static_cast<char>(flipped.back() ^ 0x5a);
@@ -548,9 +570,14 @@ int Run(GraphicContext& graphics) {
 			      "the small pipeline was not created");
 			Check(dispatcher.Run(pipeline, 5u) == Expected(5u, SmallSteps), "the small pipeline computes a wrong value");
 			Destroy(graphics, pipeline);
-			Check(ListFiles(directory).binaries == 1, "a module below 50,000 words was written as a binary");
+			Check(ListFiles(directory).binaries == 2, "a module below 50,000 words did not produce its own binary");
+			Check(Restore(graphics, pipeline, small), "the small pipeline was not restored from its binary");
+			Check(dispatcher.Run(pipeline, 31u) == Expected(31u, SmallSteps),
+			      "the restored small pipeline computes a wrong value");
+			Destroy(graphics, pipeline);
 
 			graphics.compute_pipeline_binaries = false;
+			Check(!ComputePipelineOnDisk(graphics, big), "a binary was found on disk while the extensions are off");
 			Check(!Restore(graphics, pipeline, big), "a binary was restored while the extensions are off");
 			Destroy(graphics, pipeline);
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
@@ -576,7 +603,7 @@ int Run(GraphicContext& graphics) {
 				Destroy(graphics, created[i]);
 			}
 			const auto concurrent = ListFiles(directory);
-			Check(concurrent.binaries == 1 && concurrent.temporary == 0,
+			Check(concurrent.binaries == 2 && concurrent.temporary == 0,
 			      "concurrent captures left " + std::to_string(concurrent.binaries) + " binary files and " +
 			          std::to_string(concurrent.temporary) + " temporary files");
 			Check(Restore(graphics, pipeline, big), "the binary written by concurrent captures is not restored");
@@ -622,7 +649,7 @@ int Run(GraphicContext& graphics) {
 			Destroy(graphics, pipeline);
 			graphics.device.destroyShaderModule(big2.module, nullptr);
 			const auto after_concurrent_lookup = ListFiles(directory);
-			Check(after_concurrent_lookup.binaries == 2 && after_concurrent_lookup.temporary == 0,
+			Check(after_concurrent_lookup.binaries == 3 && after_concurrent_lookup.temporary == 0,
 			      "concurrent lookup during capture left " +
 			          std::to_string(after_concurrent_lookup.binaries) + " binary files and " +
 			          std::to_string(after_concurrent_lookup.temporary) + " temporary files");

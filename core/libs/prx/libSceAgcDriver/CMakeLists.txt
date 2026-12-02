@@ -108,11 +108,17 @@ if(BUILD_TESTING)
     add_test(NAME kyty_shim_system_content COMMAND kyty_shim_system_content_tests)
     set_tests_properties(kyty_shim_system_content PROPERTIES TIMEOUT 20)
     endif()
-    add_test_executable(kyty_variant_bench KytyShim/tools/VariantBench.cpp KytyShim/src/Log.cpp)
-    target_include_directories(kyty_variant_bench PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+    add_test_executable(kyty_variant_bench KytyShim/tools/VariantBench.cpp KytyShim/tools/ShaderDryRun.cpp
+            KytyShim/tools/PrepareCoverage.cpp KytyShim/tools/KeyCensus.cpp ${CMAKE_SOURCE_DIR}/tools/precache/ComputePrepare.cpp
+            KytyShim/src/Log.cpp)
+    target_include_directories(kyty_variant_bench PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
+            ${CMAKE_SOURCE_DIR}/tools/precache)
     configure_host_test_executable(kyty_variant_bench)
     if(MINGW)
         target_link_libraries(kyty_variant_bench PRIVATE stdc++ gcc_eh)
+    endif()
+    if(WIN32 AND NOT ANYPS5_KYTY_DLL)
+        target_link_libraries(kyty_variant_bench PRIVATE "$<TARGET_PROPERTY:Kyty::gpu,ANYPS5_KYTY_ZSTD_ARCHIVE>")
     endif()
     target_link_libraries(kyty_variant_bench PRIVATE Kyty::gpu libkernel libc)
     add_test(NAME kyty_shim_variant_bench COMMAND kyty_variant_bench --self-test)
@@ -155,7 +161,8 @@ if(BUILD_TESTING)
     set_tests_properties(kyty_shim_settings PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "kyty_shim_settings: ok")
     add_test(NAME kyty_shim_settings_environment COMMAND kyty_shim_settings_tests environment)
     set_tests_properties(kyty_shim_settings_environment PROPERTIES TIMEOUT 20
-            ENVIRONMENT "KYTY_SETTINGS_TEST_UNREAD=1;KYTY_HDR=0" PASS_REGULAR_EXPRESSION "kyty_shim_settings_environment: ok")
+            ENVIRONMENT "KYTY_SETTINGS_TEST_UNREAD=1;KYTY_HDR=0;KYTY_Native_RT=1;kyty_settingS_warning=1"
+            PASS_REGULAR_EXPRESSION "kyty_shim_settings_environment: ok")
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/KytyShim/tests/CMakeLists.txt)
         add_subdirectory(KytyShim/tests)
     endif()
@@ -209,7 +216,7 @@ if(NOT ANYPS5_KYTY_DLL)
         set_target_properties(kyty_precache_xxhash PROPERTIES PREFIX "" OUTPUT_NAME "xxhash"
                 RUNTIME_OUTPUT_DIRECTORY "${precacheToolsDir}")
         add_executable(kyty_precache EXCLUDE_FROM_ALL
-                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp
+                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp ${precacheSources}/ComputePrepare.cpp
                 KytyShim/src/Config.cpp KytyShim/src/NativeRt.cpp KytyShim/src/Log.cpp)
         add_dependencies(kyty_precache agc_trace_revision libSceAgcDriver kyty_precache_xxhash)
         target_include_directories(kyty_precache PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated)

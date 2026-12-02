@@ -2,12 +2,15 @@
 #include "RenderExecutorTestAccess.h"
 #include "TestVulkanDevice.h"
 #include "common/emulatorConfig.h"
+#include "common/frameProfile.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "kernel/memory.h"
+#include "prx/libc/include/RunReport.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <spirv-tools/libspirv.hpp>
@@ -17,6 +20,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,8 +37,19 @@
 
 namespace Libs::Graphics {
 
+struct TextureCacheTestAccess {
+	static void Untrack(TextureCache& cache, ImageId id) {
+		Common::ScopedLock lock {cache.m_lock};
+		cache.UntrackImage(id);
+	}
+	static void ReleaseDepthCopies(TextureCache& cache, ImageId color_id) {
+		Common::ScopedLock lock {cache.m_lock};
+		cache.ReleaseDepthCopies(color_id);
+	}
+};
+
 struct ImageHeapTestAccess {
-	static constexpr size_t TableLimit = ShaderRecompiler::IR::ImageHeapCapacity * 7u / 8u;
+	static size_t TableLimit(const ImageHeap& heap) { return static_cast<size_t>(heap.Capacity()) * 7u / 8u; }
 
 	static void VerifyDiscovery(ImageHeap& heap) { heap.m_verify_discovery = true; }
 
@@ -48,21 +63,32 @@ struct ImageHeapTestAccess {
 	}
 
 	static bool CanReuseDcc(ImageHeap& heap) {
-		if (heap.m_dcc_active.size() + heap.m_dcc_settled.size() != 1u) return false;
-		auto& entry = !heap.m_dcc_active.empty() ? heap.m_dcc_active.front() : heap.m_dcc_settled.front();
+		if (heap.m_dcc_active.size() + heap.m_dcc_settled.size() + heap.m_dcc_watched.size() != 1u) return false;
+		auto& entry = !heap.m_dcc_active.empty()
+		                  ? heap.m_dcc_active.front()
+		                  : (!heap.m_dcc_settled.empty() ? heap.m_dcc_settled.front() : heap.m_dcc_watched.front());
 		bool settled = false;
-		return heap.ReuseDcc(entry, settled);
+		bool watched = false;
+		return heap.ReuseDcc(entry, settled, watched);
 	}
+	static size_t   DccWatchedCount(const ImageHeap& heap) { return heap.m_dcc_watched.size(); }
+	static size_t   DccActiveCount(const ImageHeap& heap) { return heap.m_dcc_active.size(); }
+	static uint64_t DccWatchedSkips(const ImageHeap& heap) { return heap.m_rebind_stats.dcc_watched_skips; }
+	static uint64_t DccWatchedScans(const ImageHeap& heap) { return heap.m_rebind_stats.dcc_watched_scans; }
 
 	static bool CanReuseHeld(ImageHeap& heap) {
 		return heap.m_held.size() == 1 && heap.RangeUnchanged(heap.m_held.front());
 	}
 
 	static void Fill(ImageHeap& heap) {
+		const auto limit    = TableLimit(heap);
 		const auto occupied = heap.m_elements.size();
-		heap.m_elements.resize(TableLimit);
-		heap.m_uses.resize(TableLimit);
-		for (size_t i = occupied; i < TableLimit; ++i) heap.m_elements[i].refs = 1;
+		heap.m_elements.resize(limit);
+		heap.m_uses.resize(limit);
+		for (size_t i = occupied; i < limit; ++i) {
+			heap.m_elements[i].refs       = 1;
+			heap.m_elements[i].generation = 1;
+		}
 	}
 
 	static void Release(ImageHeap& heap, uint32_t index) {
@@ -72,7 +98,19 @@ struct ImageHeapTestAccess {
 
 	static size_t Pending(const ImageHeap& heap) { return heap.m_pending.size(); }
 	static size_t Occupied(const ImageHeap& heap) { return heap.m_elements.size() - heap.m_free.size(); }
-	static size_t TableSlotsFree(const ImageHeap& heap) { return TableLimit - std::min(TableLimit, Occupied(heap)); }
+	static uint64_t Resolves(const ImageHeap& heap) { return heap.m_cost_total.resolves + heap.m_cost.resolves; }
+	static uint64_t Deferred(const ImageHeap& heap) { return heap.m_cost_total.deferred + heap.m_cost.deferred; }
+	static uint64_t DccChecks(const ImageHeap& heap) { return heap.m_cost_total.dcc + heap.m_cost.dcc; }
+	static size_t   ActiveDcc(const ImageHeap& heap) { return heap.m_dcc_active.size(); }
+	static uint64_t Declines(const ImageHeap& heap) {
+		uint64_t count = 0;
+		for (const auto declines: heap.m_declines) count += declines;
+		return count;
+	}
+	static size_t TableSlotsFree(const ImageHeap& heap) {
+		const auto limit = TableLimit(heap);
+		return limit - std::min(limit, Occupied(heap));
+	}
 	static size_t ViewBytes() { return sizeof(ImageHeap::View); }
 
 	static uint32_t LiveSlot(const ImageHeap& heap, const ShaderRecompiler::IR::DescriptorValue& value) {
@@ -525,7 +563,7 @@ void CheckHeapReserve(GraphicContext& graphics, uint64_t address, uint64_t bytes
 	Check(!heap.Acquire(request, result), "a descriptor table cannot consume the indirect reserve");
 	request.table = false;
 	request.root  = &root;
-	Check(heap.Acquire(request, result) && ImageHeapTestAccess::LiveSlot(heap, texture) >= ImageHeapTestAccess::TableLimit,
+	Check(heap.Acquire(request, result) && ImageHeapTestAccess::LiveSlot(heap, texture) >= ImageHeapTestAccess::TableLimit(heap),
 	      "a non-table indirect view can allocate from the indirect reserve");
 	heap.Rebind(renderer.GetRenderExecutor());
 	scheduler.Finish();
@@ -736,8 +774,27 @@ void CheckFixedTableMetadataBacking(GraphicContext& graphics, uint64_t address, 
 		Check(false, "unmap DCC metadata backing");
 		return;
 	}
-	Check(!RenderExecutorTestAccess::ResolveTableSlot(executor, root, dcc),
-	      "fixed table slot is null while its DCC metadata is unmapped");
+	namespace Profile = Common::FrameProfile;
+	static std::atomic<unsigned> failures {0};
+	failures.store(0, std::memory_order_relaxed);
+	Profile::SetFailureSink([](uint8_t kind, uint8_t cause, int32_t format, int32_t view) noexcept {
+		if (kind == static_cast<uint8_t>(RunReport::FailureKind::NullImage) &&
+		    cause == static_cast<uint8_t>(RunReport::NullImageCause::UnreadableMemory) &&
+		    format == VK_FORMAT_R8_UNORM && view == format) {
+			failures.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			failures.fetch_add(2, std::memory_order_relaxed);
+		}
+	});
+	const auto profile_failures = Profile::FailureSerial();
+	Check(!Profile::On(), "the frame profiler is off");
+	const IR::DescriptorValue empty {.dword_count = 8u};
+	Check(!executor.ResolveTexture(root, empty).image_id && failures == 0,
+	      "an empty guest texture returns a null image without reporting a failure");
+	Check(!RenderExecutorTestAccess::ResolveTableSlot(executor, root, dcc) && failures == 1,
+	      "unreadable DCC metadata reports a null image failure with the requested format");
+	Check(Profile::FailureSerial() == profile_failures, "the disabled frame profiler recorded no failures");
+	Profile::SetFailureSink(nullptr);
 
 	void* metadata_backing = reinterpret_cast<void*>(metadata);
 	if (sceKernelMapFlexibleMemory(&metadata_backing, Page, 3, 0x90) != 0 ||
@@ -1031,6 +1088,445 @@ void CheckHeapProfileDedup(GraphicContext& graphics, uint64_t address, uint64_t 
 	renderer.UnmapMemory(address, bytes);
 }
 
+void CheckHeapDispatchBarriers(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	auto&      buffers  = renderer.GetBufferCache();
+	const auto finish   = [&](vk::PipelineLayout layout) {
+		scheduler.Finish();
+		if (layout) graphics.device.destroyPipelineLayout(layout);
+		renderer.UnmapMemory(address, bytes);
+	};
+	constexpr size_t   Images     = 8;
+	constexpr uint32_t Dispatches = 64;
+	const auto         base       = (address + 0xffffu) & ~uint64_t {0xffffu};
+	if (base + Images * 0x20000u > address + bytes) {
+		Check(false, "dispatch barriers: the guest mapping holds the DCC images");
+		finish(nullptr);
+		return;
+	}
+	std::array<IR::DescriptorValue, Images> values {};
+	std::array<uint8_t, 4096>               codes {};
+	for (size_t i = 0; i < Images; ++i) {
+		const auto data     = base + i * 0x20000u;
+		const auto metadata = data + 0x10000u;
+		values[i]           = HeapTexture(data);
+		values[i].dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		values[i].dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+		values[i].dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+		Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+		buffers.InvalidateMemory(metadata, codes.size());
+	}
+	IR::ImageResource root;
+	root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "dispatch barriers: empty descriptor set layout");
+		finish(nullptr);
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "dispatch barriers: pipeline layout");
+		finish(nullptr);
+		return;
+	}
+	const auto dispatch = [&] {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		return admitted;
+	};
+	Check(dispatch(), "dispatch barriers: the heap admits the DCC images a dispatch reads");
+	std::array<ImageId, Images> images {};
+	bool                        bound = true;
+	for (size_t i = 0; i < Images; ++i) {
+		images[i] = ImageHeapTestAccess::BoundImage(heap, values[i]);
+		bound     = bound && static_cast<bool>(images[i]);
+	}
+	Check(bound, "dispatch barriers: every DCC image binds through the heap");
+	if (!bound) {
+		finish(layout.value);
+		return;
+	}
+	const auto write = [&] {
+		for (const auto id: images) {
+			auto& image = textures.GetImage(id);
+			image.MarkGpuModified();
+			(void)image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+			                        vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+		}
+	};
+	const auto run = [&](uint32_t dispatches, uint64_t& barriers, uint64_t& resolves) {
+		const auto barriers_before = CommandRecorder::RecordedBarriers();
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		bool       admitted        = true;
+		for (uint32_t i = 0; i < dispatches; ++i) {
+			write();
+			admitted = dispatch() && admitted;
+		}
+		barriers = CommandRecorder::RecordedBarriers() - barriers_before;
+		resolves = ImageHeapTestAccess::Resolves(heap) - resolves_before;
+		return admitted;
+	};
+	uint64_t same_barriers = 0, same_resolves = 0;
+	Check(run(Dispatches, same_barriers, same_resolves), "dispatch barriers: every dispatch of the frame keeps its heap view");
+	std::array<uint8_t, 256> texels {};
+	texels.fill(0x5a);
+	Check(renderer.InvalidateMemoryForWrite(base, texels.size()), "dispatch barriers: the CPU write lands in mapped memory");
+	Libs::LibKernel::Memory::WriteBacking(base, texels.data(), texels.size());
+	const auto cpu_before = ImageHeapTestAccess::Resolves(heap);
+	Check(dispatch(), "dispatch barriers: the dispatch after a CPU write keeps its heap view");
+	const auto cpu_resolves = ImageHeapTestAccess::Resolves(heap) - cpu_before;
+	Check(cpu_resolves == 1u, "dispatch barriers: a CPU write to a DCC image is resolved in the frame it lands in");
+	heap.RunGarbageCollector();
+	uint64_t next_barriers = 0, next_resolves = 0;
+	Check(run(Dispatches, next_barriers, next_resolves), "dispatch barriers: every dispatch of the next frame keeps its heap view");
+	std::printf("%s: %u dispatches writing %zu DCC heap images: %" PRIu64 " barriers and %" PRIu64
+	            " resolutions in the frame that bound them, %" PRIu64 " barriers and %" PRIu64
+	            " resolutions in the next frame, %" PRIu64 " left for the next frame, %" PRIu64
+	            " resolutions after a CPU write\n",
+	            g_name, Dispatches, Images, same_barriers, same_resolves, next_barriers, next_resolves,
+	            ImageHeapTestAccess::Deferred(heap), cpu_resolves);
+	Check(same_resolves == 0u, "dispatch barriers: a DCC image is not resolved again in the frame that resolved it");
+	Check(next_resolves == Images, "dispatch barriers: each written DCC image is resolved again once in the next frame");
+	Check(same_barriers <= Dispatches * 2u && next_barriers <= Dispatches * 2u + Images * 4u,
+	      "dispatch barriers: the heap records a bounded number of barriers per dispatch, whatever the number of "
+	      "written DCC images");
+	bool kept = true;
+	for (size_t i = 0; i < Images; ++i) kept = kept && ImageHeapTestAccess::BoundImage(heap, values[i]) == images[i];
+	Check(kept, "dispatch barriers: the written DCC images keep their slots");
+	finish(layout.value);
+}
+
+void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	auto&      buffers  = renderer.GetBufferCache();
+	const auto finish   = [&](vk::PipelineLayout layout) {
+		scheduler.Finish();
+		if (layout) graphics.device.destroyPipelineLayout(layout);
+		renderer.UnmapMemory(address, bytes);
+	};
+	constexpr size_t   Images  = 348;
+	constexpr uint32_t Rebinds = 256;
+	const auto         base    = (address + 0xffffu) & ~uint64_t {0xffffu};
+	if (base + Images * 0x20000u > address + bytes) {
+		Check(false, "dcc epoch: the guest mapping holds the DCC images");
+		finish(nullptr);
+		return;
+	}
+	std::vector<IR::DescriptorValue> values(Images);
+	std::array<uint8_t, 4096>        codes {};
+	for (size_t i = 0; i < Images; ++i) {
+		const auto data     = base + i * 0x20000u;
+		const auto metadata = data + 0x10000u;
+		values[i]           = HeapTexture(data);
+		values[i].dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		values[i].dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+		values[i].dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+		Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+		buffers.InvalidateMemory(metadata, codes.size());
+	}
+	IR::ImageResource root;
+	root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "dcc epoch: empty descriptor set layout");
+		finish(nullptr);
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "dcc epoch: pipeline layout");
+		finish(nullptr);
+		return;
+	}
+	uint64_t   rebind_ns = 0;
+	const auto dispatch  = [&] {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+		const auto start    = std::chrono::steady_clock::now();
+		heap.Rebind(executor);
+		rebind_ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		return admitted;
+	};
+	Check(dispatch(), "dcc epoch: the heap admits the DCC images a dispatch reads");
+	std::vector<ImageId> images(Images);
+	bool                 bound = true;
+	for (size_t i = 0; i < Images; ++i) {
+		images[i] = ImageHeapTestAccess::BoundImage(heap, values[i]);
+		bound     = bound && static_cast<bool>(images[i]);
+	}
+	Check(bound, "dcc epoch: every DCC image binds through the heap");
+	if (!bound) {
+		finish(layout.value);
+		return;
+	}
+	for (const auto id: images) {
+		auto& image = textures.GetImage(id);
+		image.MarkGpuModified();
+		(void)image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+		                        vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+	}
+	const auto checks_written = ImageHeapTestAccess::DccChecks(heap);
+	Check(dispatch(), "dcc epoch: the dispatch after the GPU writes keeps its heap view");
+	const auto written_checks = ImageHeapTestAccess::DccChecks(heap) - checks_written;
+	Check(ImageHeapTestAccess::ActiveDcc(heap) == Images, "dcc epoch: the written DCC images stay active discoveries");
+	const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+	const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+	rebind_ns                  = 0;
+	bool admitted              = true;
+	for (uint32_t i = 0; i < Rebinds; ++i) admitted = dispatch() && admitted;
+	const auto steady_ns       = rebind_ns;
+	const auto steady_checks   = ImageHeapTestAccess::DccChecks(heap) - checks_before;
+	const auto steady_resolves = ImageHeapTestAccess::Resolves(heap) - resolves_before;
+	Check(admitted, "dcc epoch: every rebind keeps its heap view");
+	std::array<uint8_t, 256> texels {};
+	texels.fill(0x5a);
+	Check(renderer.InvalidateMemoryForWrite(base, texels.size()), "dcc epoch: the CPU write lands in mapped memory");
+	Libs::LibKernel::Memory::WriteBacking(base, texels.data(), texels.size());
+	const auto cpu_before = ImageHeapTestAccess::Resolves(heap);
+	Check(dispatch(), "dcc epoch: the dispatch after a CPU write keeps its heap view");
+	const auto cpu_resolves = ImageHeapTestAccess::Resolves(heap) - cpu_before;
+	heap.RunGarbageCollector();
+	const auto next_before = ImageHeapTestAccess::Resolves(heap);
+	Check(dispatch(), "dcc epoch: the first dispatch of the next frame keeps its heap view");
+	const auto next_resolves = ImageHeapTestAccess::Resolves(heap) - next_before;
+	std::printf("%s: %zu active DCC heap images, %u rebinds: %.2f us of CPU per rebind, %" PRIu64
+	            " DCC re-checks and %" PRIu64 " resolutions in total; %" PRIu64
+	            " re-checks after the GPU writes, %" PRIu64 " resolutions after a CPU write, %" PRIu64
+	            " in the next frame\n",
+	            g_name, Images, Rebinds, static_cast<double>(steady_ns) / Rebinds / 1000.0, steady_checks,
+	            steady_resolves, written_checks, cpu_resolves, next_resolves);
+	Check(written_checks == Images, "dcc epoch: GPU writes to the DCC images re-check each of them once");
+	Check(steady_checks == 0u, "dcc epoch: repeated rebinds with unchanged DCC entries re-check none of them");
+	Check(steady_resolves == 0u, "dcc epoch: repeated rebinds with unchanged DCC entries resolve none of them");
+	Check(cpu_resolves == 1u, "dcc epoch: a CPU write to a DCC image is resolved before the image is read");
+	Check(next_resolves == Images - 1u,
+	      "dcc epoch: each DCC image still written by the GPU is resolved again once in the next frame");
+	bool kept = true;
+	for (size_t i = 0; i < Images; ++i) kept = kept && ImageHeapTestAccess::BoundImage(heap, values[i]) == images[i];
+	Check(kept, "dcc epoch: the DCC images keep their slots");
+	finish(layout.value);
+}
+
+void CheckHeapSlotBarriers(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	auto&      buffers  = renderer.GetBufferCache();
+	const auto finish   = [&](vk::PipelineLayout layout) {
+		scheduler.Finish();
+		if (layout) graphics.device.destroyPipelineLayout(layout);
+		renderer.UnmapMemory(address, bytes);
+	};
+	constexpr size_t Slots = 256;
+	const auto       base  = (address + 0xffffu) & ~uint64_t {0xffffu};
+	if (base + Slots * 0x20000u > address + bytes) {
+		Check(false, "slot barriers: the guest mapping holds the textures");
+		finish(nullptr);
+		return;
+	}
+	std::vector<IR::DescriptorValue> values(Slots);
+	std::vector<uint8_t>             texels(0x10000u);
+	for (size_t i = 0; i < Slots; ++i) {
+		const auto data = base + i * 0x20000u;
+		values[i]       = HeapTexture(data);
+		if (i % 2u == 1u) values[i].dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		std::fill(texels.begin(), texels.end(), static_cast<uint8_t>(i + 1u));
+		Libs::LibKernel::Memory::WriteBacking(data, texels.data(), texels.size());
+		buffers.InvalidateMemory(data, texels.size());
+	}
+	IR::ImageResource root;
+	root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "slot barriers: empty descriptor set layout");
+		finish(nullptr);
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "slot barriers: pipeline layout");
+		finish(nullptr);
+		return;
+	}
+	IR::ImageHeapView view;
+	heap.BeginDraw();
+	const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+	Check(admitted, "slot barriers: the heap admits the new textures of a tick");
+	const auto pending_before = ImageHeapTestAccess::Pending(heap);
+	const auto barriers_start = CommandRecorder::RecordedBarriers();
+	const auto start          = std::chrono::steady_clock::now();
+	heap.Rebind(executor);
+	const auto rebind_ns = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+	const auto rebind_barriers = CommandRecorder::RecordedBarriers() - barriers_start;
+	heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+	const auto tick_barriers = CommandRecorder::RecordedBarriers() - barriers_start;
+	size_t     bound         = 0;
+	size_t     uploaded      = 0;
+	for (size_t i = 0; i < Slots; ++i) {
+		const auto id = ImageHeapTestAccess::BoundImage(heap, values[i]);
+		if (!id) continue;
+		++bound;
+		const auto& image = textures.GetImage(id);
+		uploaded += image.uploads != 0u && !image.IsCpuDirty() && !image.IsBufferModified();
+	}
+	std::printf("%s: %zu new slots (%zu pending, %zu tiled) in one tick: %" PRIu64 " barriers in the rebind, %" PRIu64
+	            " in the tick, %.1f us of CPU in the rebind, %zu bound, %zu uploaded\n",
+	            g_name, Slots, pending_before, Slots / 2u, rebind_barriers, tick_barriers,
+	            static_cast<double>(rebind_ns) / 1000.0, bound, uploaded);
+	Check(bound == Slots, "slot barriers: every new texture binds through the heap");
+	Check(uploaded == Slots, "slot barriers: every new texture holds its guest texels");
+	Check(rebind_barriers <= 4u, "slot barriers: the new slots of a tick share one barrier batch");
+	finish(layout.value);
+}
+
+void CheckHeapGlobalTable(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&              heap        = renderer.GetImageHeap();
+	auto&              buffers     = renderer.GetBufferCache();
+	constexpr uint32_t Entries     = 131072u;
+	constexpr uint64_t TableBytes  = uint64_t {Entries} * 32u;
+	const auto         table       = (address + TableBytes - 1u) & ~(TableBytes - 1u);
+	if (table + TableBytes > address + bytes) {
+		Check(false, "global table: the guest mapping holds the table");
+		scheduler.Finish();
+		renderer.UnmapMemory(address, bytes);
+		return;
+	}
+	if (ImageHeapTestAccess::TableLimit(heap) < Entries + 1u) {
+		std::printf("%s: a heap of %u slots cannot hold a table of %u textures on this device\n", g_name,
+		            heap.Capacity(), Entries);
+		Check(heap.Capacity() < ImageHeapSlots::HeapCapacity, "global table: only a device that limits the heap skips the table");
+		scheduler.Finish();
+		renderer.UnmapMemory(address, bytes);
+		return;
+	}
+	std::vector<uint32_t> words(size_t {Entries} * 8u);
+	for (uint32_t i = 0; i < Entries; ++i) {
+		const auto value = DedupTexture((uint64_t {1} << 36u) + (uint64_t {i} << 16u), Prospero::BufferFormat::k8_8_8_8UNorm);
+		std::memcpy(&words[size_t {i} * 8u], value.dwords.data(), sizeof(value.dwords));
+	}
+	Libs::LibKernel::Memory::WriteBacking(table, words.data(), TableBytes);
+	buffers.InvalidateMemory(table, TableBytes);
+	IR::ImageResource base_root;
+	base_root.dimension          = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	base_root.mip_mode           = IR::ImageMipMode::None;
+	base_root.sample_access_only = true;
+	auto access_root                   = base_root;
+	access_root.sample_access_only     = false;
+	access_root.unfiltered_access_only = true;
+	auto depth_root          = base_root;
+	depth_root.depth_compare = true;
+	auto mip_root     = base_root;
+	mip_root.mip_mode = IR::ImageMipMode::Dynamic;
+	const std::array<std::pair<const char*, IR::ImageResource>, 5> profiles {{
+	    {"sampled", IR::ImageTableHeapProfile(base_root, false)},
+	    {"unfiltered", IR::ImageTableHeapProfile(access_root, false)},
+	    {"sRGB without degamma", IR::ImageTableHeapProfile(base_root, true)},
+	    {"depth compare", IR::ImageTableHeapProfile(depth_root, false)},
+	    {"dynamic mips", IR::ImageTableHeapProfile(mip_root, false)},
+	}};
+	const auto occupied = ImageHeapTestAccess::Occupied(heap);
+	for (const auto& [name, profile]: profiles) {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		Check(heap.Acquire({.base = table, .size = TableBytes, .step = 32u, .count = Entries, .root = &profile, .table = true},
+		                   view),
+		      std::string("global table: the heap admits a table of 131072 textures read as ") + name);
+		Check(view.slot_count == TableBytes / 4u && ImageHeapTestAccess::Occupied(heap) == occupied + Entries,
+		      std::string("global table: the table read as ") + name + " shares the slots of the first one");
+	}
+	std::printf("%s: %u textures in one table take %zu of %u slots under %zu shader profiles\n", g_name, Entries,
+	            ImageHeapTestAccess::Occupied(heap) - occupied, heap.Capacity(), profiles.size());
+	Check(ImageHeapTestAccess::Declines(heap) == 0u, "global table: no heap view is refused");
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
+}
+
+enum class HeapCase { DispatchBarriers, GlobalTable, DccEpoch, SlotBarriers };
+
+int HeapCost(HeapCase which) {
+	constexpr std::array<const char*, 4> Names {"kyty_shim_image_heap_dispatch_barriers", "kyty_shim_image_heap_global_table",
+	                                            "kyty_shim_image_heap_dcc_epoch", "kyty_shim_image_heap_slot_barriers"};
+	g_name = Names[static_cast<size_t>(which)];
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* unavailable = gpu.Initialize(true, true)) {
+		std::fprintf(stderr, "%s: %s\n", g_name, unavailable);
+		return std::getenv("ANYPS5_REQUIRE_VULKAN") ? 1 : 77;
+	}
+	if (!gpu.graphics.CreateAllocator()) return 1;
+	void*              guest = nullptr;
+	const uint64_t     bytes = which == HeapCase::GlobalTable      ? 0x1000000u
+	                           : which == HeapCase::DispatchBarriers ? 0x400000u
+	                                                                 : 0x3000000u;
+	if (sceKernelMapFlexibleMemory(&guest, bytes, 3, 0) != 0 || guest == nullptr) {
+		Check(false, "map backing for the heap tables and textures");
+		return Finish();
+	}
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	if (ClassifyGuestMapping(address, bytes) == GuestMappingSpace::CpuOnly) {
+		if (sceKernelMunmap(address, bytes) != 0) {
+			Check(false, "release the CPU-only guest allocation");
+			return Finish();
+		}
+		std::fprintf(stderr, "%s: guest allocation at %p lies outside the GPU address ranges\n", g_name, guest);
+		return 77;
+	}
+	switch (which) {
+		case HeapCase::DispatchBarriers: CheckHeapDispatchBarriers(gpu.graphics, address, bytes); break;
+		case HeapCase::GlobalTable: CheckHeapGlobalTable(gpu.graphics, address, bytes); break;
+		case HeapCase::DccEpoch: CheckHeapDccEpoch(gpu.graphics, address, bytes); break;
+		case HeapCase::SlotBarriers: CheckHeapSlotBarriers(gpu.graphics, address, bytes); break;
+	}
+	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");
+	return Finish();
+}
+
+void CheckWatchedDccClearing(GraphicContext& graphics, uint64_t address, uint64_t bytes);
+
 int HeapReplay(bool discovery, bool verify = false) {
 	g_name = discovery ? "kyty_shim_image_heap_discovery" : "kyty_shim_image_heap_exhaustion";
 	Common::InitializeThreads();
@@ -1059,7 +1555,10 @@ int HeapReplay(bool discovery, bool verify = false) {
 	}
 	if (discovery) {
 		CheckHeapDiscovery(gpu.graphics, address, bytes, verify);
-		if (verify) CheckFixedTableMetadataBacking(gpu.graphics, address, bytes);
+		if (verify) {
+			CheckFixedTableMetadataBacking(gpu.graphics, address, bytes);
+			CheckWatchedDccClearing(gpu.graphics, address, bytes);
+		}
 	} else {
 		CheckHeapExhaustion(gpu.graphics, address, bytes);
 		CheckHeapReserve(gpu.graphics, address, bytes);
@@ -1136,14 +1635,17 @@ void CheckRuntimeTableLayout(GraphicContext& graphics, uint64_t address) {
 	indirect.table_mask   = 0x7fu;
 	indirect.table_offset = 0;
 	translated.program.descriptor_sources = plan.descriptor_sources;
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	RefusingHeap                     heap;
 	const IR::SrtRuntime             runtime {.user_data = user, .read_specialization_memory = ReadRuntimeTable, .image_heap = &heap};
 	IR::ResourceSnapshot             snapshot;
 	IR::ResourceSpecialization       fallback;
-	if (!IR::MaterializeFallbackResources(plan, runtime, snapshot, fallback) || fallback.images.empty() ||
-	    fallback.images[0].table_capacity != IR::RuntimeTableCapacity) {
-		Check(false, "run-time table layout: the fallback reads its table at run time");
+	Check(IR::ComputeHeapImage(plan, 0u), "run-time table layout: a compute table reads the image heap");
+	plan.stage       = ShaderType::Pixel;
+	const bool built = IR::MaterializeFallbackResources(plan, runtime, snapshot, fallback);
+	plan.stage       = ShaderType::Compute;
+	if (!built || fallback.images.empty() || fallback.images[0].table_capacity != IR::RuntimeTableCapacity) {
+		Check(false, "run-time table layout: the graphics fallback reads its table at run time");
 		return;
 	}
 	auto compiled = ShaderRecompiler::CompileProgram(std::move(translated), options, fallback, 0u);
@@ -1207,15 +1709,22 @@ void CheckRuntimeTableBindings(GraphicContext& graphics, uint64_t address, uint6
 	};
 	const auto ab = snapshot({null_value, texture_a, texture_b}, 7001u);
 	const auto ac = snapshot({null_value, texture_a, texture_c}, 7002u);
-	std::vector<IR::DescriptorValue> many(IR::MaxIndirectDescriptorProbes + 1u, texture_a);
+	std::vector<IR::DescriptorValue> wide_slots(IR::MaxIndirectDescriptorProbes + 1u, texture_a);
+	wide_slots[0]   = null_value;
+	const auto wide = snapshot(std::move(wide_slots), 7003u);
+	std::vector<IR::DescriptorValue> many(size_t {graphics.runtime_table_limit} + 1u, texture_a);
 	many[0]           = null_value;
-	const auto huge   = snapshot(std::move(many), 7003u);
+	const auto huge   = snapshot(std::move(many), 7004u);
 	const ShaderStageRuntime ab_stage {&module, &ab};
 	const ShaderStageRuntime ac_stage {&module, &ac};
+	const ShaderStageRuntime wide_stage {&module, &wide};
 	const ShaderStageRuntime huge_stage {&module, &huge};
 	Check(RenderExecutorTestAccess::RuntimeTablesFit(executor, ab_stage), "run-time tables: a three-slot table fits");
+	Check(RenderExecutorTestAccess::RuntimeTablesFit(executor, wide_stage) ==
+	          (graphics.runtime_table_limit > IR::MaxIndirectDescriptorProbes),
+	      "run-time tables: a table above 65,536 slots is bound when the device indexes it");
 	Check(!RenderExecutorTestAccess::RuntimeTablesFit(executor, huge_stage),
-	      "run-time tables: a table beyond the per-table ceiling is skipped, not bound");
+	      "run-time tables: a table beyond the device limit is skipped, not bound");
 
 	const vk::DescriptorSetLayoutBinding binding {IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eSampledImage, 1u,
 	                                              vk::ShaderStageFlagBits::eCompute};
@@ -1261,6 +1770,14 @@ void CheckRuntimeTableBindings(GraphicContext& graphics, uint64_t address, uint6
 	Check(RenderExecutorTestAccess::RuntimeTableSet(executor) == set,
 	      "run-time tables: unchanged live descriptors bind the same set again");
 	const auto before_images = RenderExecutorTestAccess::RuntimeImages(executor);
+	RenderExecutorTestAccess::BindImage(executor, before_images[1], false);
+	const auto ro_bound = commit(ab_stage);
+	Check(ro_bound.runtime_table_slots.empty() && RenderExecutorTestAccess::RuntimeTableSet(executor) == set,
+	      "run-time tables: read-only bound images stay skipped");
+	RenderExecutorTestAccess::BindImage(executor, before_images[1], true);
+	const auto rw_bound = commit(ab_stage);
+	Check(!rw_bound.runtime_table_slots.empty(), "run-time tables: storage bound images are still checked");
+	RenderExecutorTestAccess::Reset(executor);
 	renderer.GetTextureCache().UnmapMemory(address + 0x8000u, 0x1000u);
 	(void)commit(ab_stage);
 	const auto after_serial = RenderExecutorTestAccess::RuntimeTableSet(executor);
@@ -1619,6 +2136,385 @@ int FixedTablesBench(int argc, char** argv) {
 	return Finish();
 }
 
+void CheckDepthCopyTableWatch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	const auto source_addr = (address + 0xffffu) & ~uint64_t {0xffffu};
+	auto       float_tex   = HeapTexture(source_addr);
+	float_tex.dwords[1]    = static_cast<uint32_t>((source_addr >> 40u) & 0xffu) |
+	                         (static_cast<uint32_t>(Prospero::BufferFormat::k32Float) << 20u) | (3u << 30u);
+	float_tex.dwords[3]    = 0x204u | (9u << 28u);
+
+	IR::ImageResource color_root;
+	color_root.resource_class = IR::ImageResourceClass::Sampled;
+	color_root.numeric_class  = Prospero::TextureNumericClass::Float;
+	color_root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	color_root.read           = true;
+
+	const auto color_binding = executor.ResolveTexture(color_root, float_tex);
+	const auto source_id     = color_binding.image_id;
+	Check(static_cast<bool>(source_id), "depth-copy watch: resolve float color source image");
+	if (!source_id) {
+		scheduler.Finish();
+		scheduler.Wait(scheduler.CurrentTick());
+		renderer.UnmapMemory(address, bytes);
+		return;
+	}
+	(void)textures.FindTexture(source_id, color_binding.desc);
+	scheduler.Finish();
+	scheduler.Wait(scheduler.CurrentTick());
+
+	RuntimeTableRig rt_rig(graphics, renderer, scheduler, 1u);
+	rt_rig.module.info.info.images[0].depth_compare = true;
+
+	ShaderModule fixed_module;
+	auto         fixed_root     = color_root;
+	fixed_root.depth_compare    = true;
+	fixed_root.table            = 0u;
+	fixed_root.table_capacity   = 16u;
+	fixed_root.descriptor_index = 0u;
+	fixed_root.table_descriptor_base = 0u;
+	const auto kind = *IR::DescriptorBindingForImage(fixed_root);
+	fixed_module.info.stage = ShaderType::Compute;
+	fixed_module.info.info.images.push_back(fixed_root);
+	fixed_module.info.bindings.descriptor_counts[static_cast<size_t>(kind)] = fixed_root.table_capacity;
+	fixed_module.info.bindings.descriptor_mask = uint64_t {1} << static_cast<size_t>(kind);
+	const vk::DescriptorSetLayoutBinding fixed_binding {IR::NativeBinding(ShaderType::Compute, kind),
+	                                                    vk::DescriptorType::eSampledImage,
+	                                                    fixed_root.table_capacity,
+	                                                    vk::ShaderStageFlagBits::eCompute};
+	const auto fixed_set_layout =
+	    graphics.device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &fixed_binding}).value;
+	DescriptorHeap::RegisterLayout(fixed_set_layout, std::span(&fixed_binding, 1u));
+	const auto fixed_pipeline_layout =
+	    graphics.device.createPipelineLayout({.setLayoutCount = 1u, .pSetLayouts = &fixed_set_layout}).value;
+	PipelineCache::Pipeline fixed_pipeline {.pipeline_layout = fixed_pipeline_layout,
+	                                        .descriptor_set_layout = fixed_set_layout,
+	                                        .push_stages = vk::ShaderStageFlagBits::eCompute};
+
+	const IR::DescriptorValue  null_value {.dword_count = 8u};
+	const IR::ResourceSnapshot snapshot {
+	    .images       = {null_value},
+	    .image_tables = {std::make_shared<const IR::ImageTableSnapshot>(IR::ImageTableSnapshot {
+	        .base = address, .size = 0x1000u, .slots = {null_value, float_tex}, .slots_id = 8801u})}};
+
+	PreparedBindings rt_prepared;
+	PreparedBindings fixed_prepared;
+	const auto       settle = [&] {
+		scheduler.Flush();
+		scheduler.Wait(scheduler.CurrentTick());
+	};
+	const auto rt_dispatch = [&] {
+		const auto before = RenderExecutorTestAccess::RuntimeStats(executor);
+		rt_rig.Dispatch(snapshot, rt_prepared);
+		auto delta = RenderExecutorTestAccess::RuntimeStats(executor);
+		delta.slots_checked -= before.slots_checked;
+		delta.slots_written -= before.slots_written;
+		delta.untouched -= before.untouched;
+		delta.always -= before.always;
+		return delta;
+	};
+	const auto fixed_dispatch = [&](uint64_t& candidates_out, size_t& pending_out, size_t& always_out) {
+		const ShaderStageRuntime stage {&fixed_module, &snapshot};
+		const auto               before_candidates = RenderExecutorTestAccess::FixedCandidates(executor);
+		executor.PrepareBindings(stage, fixed_prepared);
+		executor.RebindImages(fixed_prepared);
+		std::array stages {&fixed_prepared};
+		executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, fixed_pipeline, stages);
+		candidates_out = RenderExecutorTestAccess::FixedCandidates(executor) - before_candidates;
+		pending_out    = RenderExecutorTestAccess::FixedPendingCount(executor, fixed_prepared);
+		always_out     = RenderExecutorTestAccess::FixedAlwaysCount(executor, fixed_prepared);
+		RenderExecutorTestAccess::Reset(executor);
+	};
+	const auto settle_both = [&] {
+		(void)rt_dispatch();
+		uint64_t cand = 0;
+		size_t   pend = 0;
+		size_t   alw  = 0;
+		fixed_dispatch(cand, pend, alw);
+		settle();
+		const auto rt_warm = rt_dispatch();
+		(void)rt_warm;
+		fixed_dispatch(cand, pend, alw);
+		settle();
+	};
+	const auto verify_steady = [&](const std::string& phase) {
+		const auto rt_steady = rt_dispatch();
+		Check(RenderExecutorTestAccess::RuntimeAlwaysCount(executor) == 0u,
+		      phase + ": runtime table does not keep current depth copy in always");
+		Check(rt_steady.slots_checked == 0u && rt_steady.slots_written == 0u && rt_steady.untouched == 1u,
+		      phase + ": runtime table with current depth copy hits untouched steady state");
+		uint64_t cand = 0;
+		size_t   pend = 0;
+		size_t   alw  = 0;
+		fixed_dispatch(cand, pend, alw);
+		Check(alw == 0u && pend == 0u && cand == 0u,
+		      phase + ": fixed table leaves current depth copy out of always/pending with 0 candidates");
+		settle();
+	};
+
+	settle_both();
+	const auto rt_imgs = RenderExecutorTestAccess::RuntimeImages(executor);
+	Check(rt_imgs.size() == 2u && rt_imgs[1] && rt_imgs[1] != source_id,
+	      "depth-copy watch: runtime table resolves distinct depth copy");
+	if (rt_imgs.size() < 2u || !rt_imgs[1] || rt_imgs[1] == source_id) {
+		scheduler.Finish();
+		scheduler.Wait(scheduler.CurrentTick());
+		RenderExecutorTestAccess::Reset(executor);
+		graphics.device.destroyPipelineLayout(fixed_pipeline_layout);
+		graphics.device.destroyDescriptorSetLayout(fixed_set_layout);
+		renderer.UnmapMemory(address, bytes);
+		return;
+	}
+	const ImageId copy_id = rt_imgs[1];
+	Check(textures.GetImage(copy_id).is_depth_copy && textures.GetImage(copy_id).depth_copy_source == source_id &&
+	          textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: depth copy is current after initial commit");
+	verify_steady("initial");
+
+	auto&      source             = textures.GetImage(source_id);
+	const auto copy_ver_before_w1 = textures.ImageVersion(copy_id);
+	const auto writes_before_w1   = source.write_count;
+	(void)source.GetBarriers(source.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+	                         vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+	Check(source.write_count == writes_before_w1 + 1u &&
+	          textures.ImageVersion(copy_id) != copy_ver_before_w1 &&
+	          !textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: write transition bumps depth copy version and marks it stale");
+
+	const auto src_ver_before_w2  = textures.ImageVersion(source_id);
+	const auto copy_ver_before_w2 = textures.ImageVersion(copy_id);
+	(void)source.GetBarriers(source.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+	                         vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+	Check(source.write_count == writes_before_w1 + 2u &&
+	          textures.ImageVersion(source_id) == src_ver_before_w2 &&
+	          textures.ImageVersion(copy_id) != copy_ver_before_w2,
+	      "depth-copy watch: repeated same-layout write notifies copy without bumping source version");
+
+	const auto rt_after_write = rt_dispatch();
+	Check(rt_after_write.slots_checked == 1u &&
+	          textures.DepthCopyCurrent(textures.GetImage(copy_id)) &&
+	          textures.GetImage(copy_id).depth_copy_writes == source.write_count,
+	      "depth-copy watch: runtime table wakes and refreshes stale depth copy");
+	(void)source.GetBarriers(source.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+	                         vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+	uint64_t cand_after_write = 0;
+	size_t   pend_after_write = 0;
+	size_t   alw_after_write  = 0;
+	fixed_dispatch(cand_after_write, pend_after_write, alw_after_write);
+	Check(cand_after_write == 1u && pend_after_write == 0u &&
+	          textures.DepthCopyCurrent(textures.GetImage(copy_id)) &&
+	          textures.GetImage(copy_id).depth_copy_writes == source.write_count,
+	      "depth-copy watch: fixed table wakes, refreshes depth copy, and exits pending");
+	settle_both();
+	verify_steady("after write");
+
+	const auto copy_ver_cpu = textures.ImageVersion(copy_id);
+	source.MarkCpuDirty();
+	Check(textures.ImageVersion(copy_id) != copy_ver_cpu &&
+	          !textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: MarkCpuDirty notifies copy");
+	settle_both();
+	Check(textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: depth copy refreshes cleanly after CPU dirty");
+	settle();
+	verify_steady("after cpu dirty");
+
+	const auto copy_ver_buf = textures.ImageVersion(copy_id);
+	source.MarkBufferModified();
+	Check(textures.ImageVersion(copy_id) != copy_ver_buf &&
+	          !textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: MarkBufferModified notifies copy");
+	source.ClearBufferModified();
+	settle_both();
+	Check(textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: depth copy recovers after ClearBufferModified");
+	settle();
+	verify_steady("after buffer modified");
+
+	const auto copy_ver_untrack = textures.ImageVersion(copy_id);
+	TextureCacheTestAccess::Untrack(textures, source_id);
+	Check(textures.ImageVersion(copy_id) != copy_ver_untrack &&
+	          !textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: UntrackImage notifies copy");
+	settle_both();
+	Check(textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: depth copy retracks source and returns current");
+	settle();
+	verify_steady("after untrack");
+
+	const auto copy_ver_release = textures.ImageVersion(copy_id);
+	TextureCacheTestAccess::ReleaseDepthCopies(textures, source_id);
+	Check(textures.ImageVersion(copy_id) != copy_ver_release,
+	      "depth-copy watch: ReleaseDepthCopies notifies copy");
+	const auto rt_reacquire = rt_dispatch();
+	const auto rt_imgs2     = RenderExecutorTestAccess::RuntimeImages(executor);
+	Check(rt_reacquire.slots_checked == 1u && rt_imgs2.size() == 2u && rt_imgs2[1] && rt_imgs2[1] != copy_id,
+	      "depth-copy watch: runtime table wakes and re-resolves new depth copy after release");
+	uint64_t cand_rel = 0;
+	size_t   pend_rel = 0;
+	size_t   alw_rel  = 0;
+	fixed_dispatch(cand_rel, pend_rel, alw_rel);
+	Check(cand_rel == 1u && pend_rel == 0u,
+	      "depth-copy watch: fixed table wakes and re-resolves new depth copy after release");
+	settle_both();
+	verify_steady("after release");
+
+	scheduler.Finish();
+	scheduler.Wait(scheduler.CurrentTick());
+	RenderExecutorTestAccess::Reset(executor);
+	graphics.device.destroyPipelineLayout(fixed_pipeline_layout);
+	graphics.device.destroyDescriptorSetLayout(fixed_set_layout);
+	renderer.UnmapMemory(address, bytes);
+}
+
+void CheckWatchedDccClearing(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	const auto data     = (address + 0x1ffffu) & ~uint64_t {0xffffu};
+	const auto metadata = data + 0x10000u;
+	auto       dcc      = HeapTexture(data);
+	dcc.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+	dcc.dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+	dcc.dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+	std::array<uint8_t, 4096> codes {};
+	codes.fill(0xff);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+
+	RuntimeTableRig rt_rig(graphics, renderer, scheduler, 1u);
+	IR::ImageResource fixed_root;
+	fixed_root.resource_class        = IR::ImageResourceClass::Sampled;
+	fixed_root.numeric_class         = Prospero::TextureNumericClass::Float;
+	fixed_root.dimension             = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	fixed_root.read                  = true;
+	fixed_root.table                 = 0u;
+	fixed_root.table_capacity        = 16u;
+	fixed_root.descriptor_index      = 0u;
+	fixed_root.table_descriptor_base = 0u;
+	ShaderModule fixed_module;
+	const auto   kind       = *IR::DescriptorBindingForImage(fixed_root);
+	fixed_module.info.stage = ShaderType::Compute;
+	fixed_module.info.info.images.push_back(fixed_root);
+	fixed_module.info.bindings.descriptor_counts[static_cast<size_t>(kind)] = fixed_root.table_capacity;
+	fixed_module.info.bindings.descriptor_mask = uint64_t {1} << static_cast<size_t>(kind);
+	const vk::DescriptorSetLayoutBinding fixed_binding {IR::NativeBinding(ShaderType::Compute, kind),
+	                                                    vk::DescriptorType::eSampledImage,
+	                                                    fixed_root.table_capacity,
+	                                                    vk::ShaderStageFlagBits::eCompute};
+	const auto fixed_set_layout =
+	    graphics.device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &fixed_binding}).value;
+	DescriptorHeap::RegisterLayout(fixed_set_layout, std::span(&fixed_binding, 1u));
+	const auto fixed_pipeline_layout =
+	    graphics.device.createPipelineLayout({.setLayoutCount = 1u, .pSetLayouts = &fixed_set_layout}).value;
+	PipelineCache::Pipeline fixed_pipeline {.pipeline_layout = fixed_pipeline_layout,
+	                                        .descriptor_set_layout = fixed_set_layout,
+	                                        .push_stages = vk::ShaderStageFlagBits::eCompute};
+
+	const IR::DescriptorValue  null_value {.dword_count = 8u};
+	const IR::ResourceSnapshot snapshot {
+	    .images       = {null_value},
+	    .image_tables = {std::make_shared<const IR::ImageTableSnapshot>(IR::ImageTableSnapshot {
+	        .base = address, .size = 0x1000u, .slots = {null_value, dcc}, .slots_id = 9901u})}};
+
+	PreparedBindings rt_prepared;
+	PreparedBindings fixed_prepared;
+	const auto       fixed_dispatch = [&] {
+		const ShaderStageRuntime stage {&fixed_module, &snapshot};
+		executor.PrepareBindings(stage, fixed_prepared);
+		executor.RebindImages(fixed_prepared);
+		std::array stages {&fixed_prepared};
+		executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, fixed_pipeline, stages);
+		RenderExecutorTestAccess::Reset(executor);
+	};
+	const auto rt_dispatch = [&] {
+		const auto before = RenderExecutorTestAccess::RuntimeStats(executor);
+		rt_rig.Dispatch(snapshot, rt_prepared);
+		auto delta = RenderExecutorTestAccess::RuntimeStats(executor);
+		delta.slots_checked -= before.slots_checked;
+		delta.untouched -= before.untouched;
+		return delta;
+	};
+
+	IR::ImageResource heap_root;
+	heap_root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	std::array heap_values {dcc};
+	IR::ImageHeapView heap_view;
+	heap.BeginDraw();
+	Check(heap.AcquireList({.owner = &heap_values, .root = &heap_root, .values = heap_values}, heap_view),
+	      "watched DCC: admit ImageHeap list");
+	heap.Rebind(executor);
+	const auto dcc_image = ImageHeapTestAccess::BoundImage(heap, dcc);
+	Check(static_cast<bool>(dcc_image), "watched DCC: resolve DCC image");
+
+	codes.fill(0x00);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+	renderer.GetBufferCache().InvalidateMemory(metadata, codes.size());
+	for (uint32_t pass = 0; pass < 3u; ++pass) {
+		heap.Rebind(executor);
+		fixed_dispatch();
+		(void)rt_dispatch();
+		scheduler.Flush();
+		scheduler.Wait(scheduler.CurrentTick());
+	}
+	Check(ImageHeapTestAccess::DccWatchedCount(heap) == 1u && ImageHeapTestAccess::DccActiveCount(heap) == 0u,
+	      "watched DCC: ImageHeap promotes clear-applied DCC image to m_dcc_watched");
+	Check(RenderExecutorTestAccess::FixedAlwaysWatchedCount(executor, fixed_prepared) == 1u &&
+	          RenderExecutorTestAccess::FixedAlwaysCount(executor, fixed_prepared) == 0u,
+	      "watched DCC: fixed table promotes clear-applied DCC element to always_watched");
+	Check(RenderExecutorTestAccess::RuntimeAlwaysWatchedCount(executor) == 1u &&
+	          RenderExecutorTestAccess::RuntimeAlwaysCount(executor) == 0u,
+	      "watched DCC: runtime table promotes clear-applied DCC slot to always_watched");
+
+	const auto skips_before = ImageHeapTestAccess::DccWatchedSkips(heap);
+	const auto scans_before = ImageHeapTestAccess::DccWatchedScans(heap);
+	heap.Rebind(executor);
+	fixed_dispatch();
+	const auto rt_steady = rt_dispatch();
+	Check(ImageHeapTestAccess::DccWatchedSkips(heap) == skips_before + 1u &&
+	          ImageHeapTestAccess::DccWatchedScans(heap) == scans_before,
+	      "watched DCC: ImageHeap skips m_dcc_watched scan when steady");
+	Check(rt_steady.slots_checked == 0u && rt_steady.untouched == 1u &&
+	          RenderExecutorTestAccess::RuntimeAlwaysWatchedCount(executor) == 1u,
+	      "watched DCC: runtime table hits untouched steady state in always_watched");
+	Check(RenderExecutorTestAccess::FixedAlwaysWatchedCount(executor, fixed_prepared) == 1u &&
+	          RenderExecutorTestAccess::FixedAlwaysCount(executor, fixed_prepared) == 0u,
+	      "watched DCC: fixed table remains in always_watched when steady");
+
+	textures.GetImage(dcc_image).ContentChanged();
+	heap.Rebind(executor);
+	Check(ImageHeapTestAccess::DccWatchedScans(heap) == scans_before + 1u &&
+	          ImageHeapTestAccess::DccWatchedCount(heap) == 0u,
+	      "watched DCC: ContentChanged wakes ImageHeap and demotes m_dcc_watched");
+	textures.GetImage(dcc_image).ContentChanged();
+	fixed_dispatch();
+	Check(RenderExecutorTestAccess::FixedAlwaysWatchedCount(executor, fixed_prepared) == 0u,
+	      "watched DCC: ContentChanged demotes fixed always_watched");
+	textures.GetImage(dcc_image).ContentChanged();
+	(void)rt_dispatch();
+	Check(RenderExecutorTestAccess::RuntimeAlwaysWatchedCount(executor) == 0u,
+	      "watched DCC: ContentChanged demotes runtime always_watched");
+
+	scheduler.Finish();
+	scheduler.Wait(scheduler.CurrentTick());
+	RenderExecutorTestAccess::Reset(executor);
+	graphics.device.destroyPipelineLayout(fixed_pipeline_layout);
+	graphics.device.destroyDescriptorSetLayout(fixed_set_layout);
+	renderer.UnmapMemory(address, bytes);
+}
+
 int RuntimeTablesIncremental() {
 	g_name = "kyty_shim_runtime_image_table_incremental";
 	constexpr uint32_t Images = 2048, Slots = 2048;
@@ -1877,6 +2773,9 @@ int RuntimeTablesIncremental() {
 		scheduler.Finish();
 		scheduler.Wait(scheduler.CurrentTick());
 		renderer.UnmapMemory(device.address, device.bytes);
+	}
+	if (g_failures == 0) {
+		CheckDepthCopyTableWatch(device.gpu.graphics, device.address, device.bytes);
 	}
 	return Finish();
 }
@@ -3187,9 +4086,9 @@ int DrawTables() {
 	slot_values[300] = {.null = true, .image = 0u};
 	slot_values[511] = {.null = false, .image = (slot_values[511].image + 2u) % ImageCount};
 	refresh_infos();
-	const auto slot_writes = [&](vk::DescriptorSet set) {
+	const auto slot_writes = [&](vk::DescriptorSet set, std::span<const uint32_t> slots) {
 		std::vector<vk::WriteDescriptorSet> result;
-		for (const auto slot: changed_slots) {
+		for (const auto slot: slots) {
 			const auto& table     = slot >= TableCapacity ? tables[0] : tables[1];
 			auto        write     = binding_write;
 			write.dstSet          = set;
@@ -3203,23 +4102,45 @@ int DrawTables() {
 	const auto copied_again  = new_set();
 	const auto written_again = new_set();
 	const auto mixed_again   = new_set();
-	fill(copied_again, false, copy_persistent, {}, slot_writes(copy_persistent),
+	fill(copied_again, false, copy_persistent, {}, slot_writes(copy_persistent, changed_slots),
 	     "copy mode after a null, an image and a view-to-null change");
 	run(copied_again, "copy mode after three slots changed");
 	std::vector<uint8_t> live_again(SlotCount, 1);
 	for (const auto slot: changed_slots) live_again[slot] = 0;
 	live_again[10] = 0;
-	fill(mixed_again, true, write_persistent, live_again, slot_writes(write_persistent),
+	fill(mixed_again, true, write_persistent, live_again, slot_writes(write_persistent, changed_slots),
 	     "write mode after three slots changed, the changed slots not proven alive");
 	run(mixed_again, "write mode after three slots changed, the changed slots not proven alive");
 	fill(written_again, true, write_persistent, {}, {}, "write mode after three slots changed");
 	run(written_again, "write mode after three slots changed");
 	for (const auto set: {copied, written}) {
-		const auto catch_up = slot_writes(set);
+		const auto catch_up = slot_writes(set, changed_slots);
 		device.updateDescriptorSets(static_cast<uint32_t>(catch_up.size()), catch_up.data(), 0, nullptr);
 	}
 	run(copied, "the copy mode set caught up with the three changed slots");
 	run(written, "the write mode set caught up with the three changed slots");
+	const auto full_slots = slot_values;
+	std::vector<uint32_t> removed;
+	for (uint32_t slot = TableCapacity / 2; slot < TableCapacity; ++slot) {
+		if (slot_values[slot].null) continue;
+		slot_values[slot].null = true;
+		removed.push_back(slot);
+	}
+	refresh_infos();
+	const auto copy_shrunk = new_set();
+	const auto write_shrunk = new_set();
+	fill(copy_shrunk, false, copy_persistent, {}, slot_writes(copy_persistent, removed),
+	     "copy mode after shrinking a table");
+	run(copy_shrunk, "copy mode after shrinking a table");
+	for (const auto slot: removed) live_again[slot] = 0;
+	fill(write_shrunk, true, write_persistent, live_again, slot_writes(write_persistent, removed),
+	     "write mode after shrinking a table");
+	run(write_shrunk, "write mode after shrinking a table");
+	slot_values = full_slots;
+	refresh_infos();
+	const auto regrown = new_set();
+	fill(regrown, false, copy_persistent, {}, slot_writes(copy_persistent, removed), "copy mode after regrowing a table");
+	run(regrown, "copy mode after regrowing a table");
 
 	device.destroyPipeline(pipeline);
 	device.destroyShaderModule(module);
@@ -3254,6 +4175,10 @@ extern "C" int RunKytyDescriptorTablesTest(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "runtime-tables-incremental") == 0) return RuntimeTablesIncremental();
 	if (argc > 1 && std::strcmp(argv[1], "heap-discovery") == 0) return HeapReplay(true);
 	if (argc > 1 && std::strcmp(argv[1], "heap-discovery-checked") == 0) return HeapReplay(true, true);
+	if (argc > 1 && std::strcmp(argv[1], "heap-dispatch-barriers") == 0) return HeapCost(HeapCase::DispatchBarriers);
+	if (argc > 1 && std::strcmp(argv[1], "heap-global-table") == 0) return HeapCost(HeapCase::GlobalTable);
+	if (argc > 1 && std::strcmp(argv[1], "heap-dcc-epoch") == 0) return HeapCost(HeapCase::DccEpoch);
+	if (argc > 1 && std::strcmp(argv[1], "heap-slot-barriers") == 0) return HeapCost(HeapCase::SlotBarriers);
 	if (argc > 1 && std::strcmp(argv[1], "draw") == 0) return DrawTables();
 	if (argc > 1 && std::strcmp(argv[1], "copies") == 0) return CopiesSwitch();
 	if (argc > 1 && std::strcmp(argv[1], "bad") == 0) return BadSwitch();

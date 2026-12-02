@@ -92,11 +92,12 @@ struct Materialized {
 };
 
 Materialized Materialize(const IR::ResourcePlan& plan, const Sharp& source, const Sharp& target,
-                         bool runtime_stride, bool fallback = false) {
+                         bool runtime_stride, bool fallback = false, bool runtime_address = false) {
 	std::array<uint32_t, 16> user_data {};
 	std::copy(source.begin(), source.end(), user_data.begin());
 	std::copy(target.begin(), target.end(), user_data.begin() + 4);
-	const IR::SrtRuntime runtime {.user_data = user_data, .runtime_stride = runtime_stride};
+	const IR::SrtRuntime runtime {.user_data = user_data, .runtime_stride = runtime_stride,
+	                              .runtime_compute_buffer_addresses = runtime_address};
 	Materialized         result;
 	result.ok = fallback ? IR::MaterializeFallbackResources(plan, runtime, result.snapshot, result.specialization)
 	                     : IR::MaterializeResources(plan, runtime, result.snapshot, result.specialization);
@@ -211,6 +212,29 @@ void RawSlot(bool sharing) {
 	Check(recorded.buffers[slot].scalar_empty == sharing, "raw: a recorded empty form reads back marked empty");
 }
 
+void RuntimeAddressing() {
+	const auto program = Translate(Shader(LoadRaw));
+	const auto slot = SourceSlot(program.plan);
+	Check(slot != UINT32_MAX, "runtime addressing: the source buffer is planned");
+	if (slot == UINT32_MAX) return;
+	const auto target = MakeSharp(TargetAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	const auto exact = MakeSharp(SourceAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	auto swizzled = MakeSharp(SourceAddress, Records, Format32UInt, SwizzleXyzw, 0, 16);
+	swizzled[1] |= 1u << 31u;
+	swizzled[3] |= (2u << 21u) | (1u << 23u);
+	const auto natural = Materialize(program.plan, exact, target, false, false, true);
+	const auto live = Materialize(program.plan, swizzled, target, false, false, true);
+	const auto fallback = Materialize(program.plan, Sharp {}, target, false, true, true);
+	Check(natural.ok && live.ok && fallback.ok, "runtime addressing: each descriptor materializes");
+	if (!natural.ok || !live.ok || !fallback.ok) return;
+	Check(natural.specialization == live.specialization && natural.specialization == fallback.specialization,
+	      "runtime addressing: stride, swizzle, ADD_TID and bounds use one recipe");
+	auto old = Materialize(program.plan, swizzled, target, false);
+	IR::ReadComputeBufferAddressesAtRunTime(program.plan, old.specialization);
+	Check(old.ok && old.specialization == natural.specialization,
+	      "runtime addressing: a legacy recipe prepares the same module");
+}
+
 uint32_t StrideWordBounds(const Sharp& sharp) {
 	ShaderBufferResource descriptor;
 	std::copy_n(sharp.begin(), std::size(descriptor.fields), descriptor.fields);
@@ -305,6 +329,19 @@ void FormattedSlot(bool sharing) {
 		      name + ": precook coverage requires identical image forms");
 		Check(!IR::EmptyBuffersServe(program.plan, other.snapshot, other.specialization, bound.specialization),
 		      name + ": a bound slot of another format never takes the module");
+		const auto live_sharp = MakeSharp(SourceAddress, Records, test.format, test.swizzle, 3, 1);
+		const auto live = Materialize(program.plan, live_sharp, target, false, false, true);
+		const auto live_other = Materialize(program.plan,
+		    MakeSharp(SourceAddress + 4u, Records, Format32UInt, SwizzleXyzw, 0, 4), target, false, false, true);
+		const auto live_empty = Materialize(program.plan, Sharp {}, target, false, false, true);
+		auto migrated = bound.specialization;
+		IR::ReadComputeBufferAddressesAtRunTime(program.plan, migrated);
+		constexpr auto runtime = IR::RuntimeBufferFormat | IR::RuntimeBufferAddressing | IR::RuntimeBufferStride;
+		Check(live.ok && live_other.ok && live_empty.ok &&
+		          live.specialization.buffers[slot].packed_stride == runtime &&
+		          live.specialization == live_other.specialization &&
+		          live.specialization == live_empty.specialization && live.specialization == migrated,
+		      name + ": live formats, bounds and migrated recipes use one key");
 	}
 }
 
@@ -329,6 +366,33 @@ void EmptyReads() {
 	Check(!IR::EmptyBufferReadBits(reserved, 0).has_value(), "reads: a reserved selector has no value");
 }
 
+void DescriptorFeedingBuffer() {
+	auto       program = Translate(Shader(LoadRaw));
+	const auto slot    = SourceSlot(program.plan);
+	Check(slot != UINT32_MAX && slot < program.plan.buffer_feeds_descriptors.size(), "feeding: the source buffer is planned");
+	if (slot == UINT32_MAX || slot >= program.plan.buffer_feeds_descriptors.size()) return;
+	program.plan.buffer_feeds_descriptors[slot] = 1u;
+	const auto target     = MakeSharp(TargetAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	const auto exact      = MakeSharp(SourceAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	const auto structured = MakeSharp(SourceAddress, Records, Format32UInt, SwizzleXyzw, 0, 16);
+	const auto live_exact       = Materialize(program.plan, exact, target, false, false, true);
+	const auto live_structured  = Materialize(program.plan, structured, target, false, false, true);
+	const auto baked_exact      = Materialize(program.plan, exact, target, false);
+	const auto baked_structured = Materialize(program.plan, structured, target, false);
+	Check(live_exact.ok && live_structured.ok && baked_exact.ok && baked_structured.ok,
+	      "feeding: each descriptor materializes");
+	if (!live_exact.ok || !live_structured.ok || !baked_exact.ok || !baked_structured.ok) return;
+	Check((live_exact.specialization.buffers[slot].packed_stride & IR::RuntimeBufferAddressing) != 0u,
+	      "feeding: a buffer that also feeds descriptors reads its addressing at run time");
+	Check(live_exact.specialization == live_structured.specialization,
+	      "feeding: stride and bounds of a buffer that feeds descriptors use one recipe");
+	Check(!(baked_exact.specialization == baked_structured.specialization),
+	      "feeding: without run-time addressing the stride stays in the key");
+	auto legacy = baked_structured.specialization;
+	IR::ReadComputeBufferAddressesAtRunTime(program.plan, legacy);
+	Check(legacy == live_exact.specialization, "feeding: a legacy recipe prepares the run-time module");
+}
+
 }
 
 int main() {
@@ -336,9 +400,11 @@ int main() {
 	const bool  sharing = setting == nullptr || std::strcmp(setting, "0") != 0;
 	Check(IR::SharesEmptyBuffers() == sharing, "the setting is read");
 	RawSlot(sharing);
+	RuntimeAddressing();
 	StrideWord(sharing);
 	FormattedSlot(sharing);
 	EmptyReads();
+	DescriptorFeedingBuffer();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
 		return 1;

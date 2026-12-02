@@ -144,6 +144,11 @@ bool IsRecordTableSource(const EmitterState& state, uint32_t source) {
 	return indirect && indirect->pointer_table && indirect->pointer_table->buffer;
 }
 
+bool IsDirectHeapImage(const EmitterState& state, const IR::ImageResource& image) {
+	return image.heap && image.source < state.program.descriptor_sources.size() &&
+	       !state.program.descriptor_sources[image.source].indirect_descriptor.has_value();
+}
+
 bool IsImageTableArraySource(const EmitterState& state, uint32_t source) {
 	if (source >= state.program.descriptor_sources.size()) return false;
 	const auto& indirect = state.program.descriptor_sources[source].indirect_descriptor;
@@ -208,7 +213,14 @@ void EmitMemoryBindings(EmitterState& state) {
 	state.memory_byte_sizes.resize(count);
 	state.memory_strides.assign(count, 0u);
 	state.memory_bounds.assign(count, {});
+	state.memory_formats.assign(count, 0u);
+	state.live_formats.assign(count, {});
 	for (const auto& buffer: state.program.info.buffers) {
+		constexpr auto live_format = IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat;
+		if (buffer.descriptor_index < count && (buffer.packed_stride & live_format) == live_format) {
+			state.memory_formats[buffer.descriptor_index] =
+			    EmitShaderDataDwordLoad(state, state.program.bindings.FormatDword() + buffer.descriptor_index);
+		}
 		if (buffer.descriptor_index < count && IR::HasRuntimeStride(buffer.packed_stride) &&
 		    state.memory_strides[buffer.descriptor_index] == 0u) {
 			const auto binding = buffer.descriptor_index;
@@ -222,7 +234,13 @@ void EmitMemoryBindings(EmitterState& state) {
 					const auto value = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word, ConstantU32(state, mask));
 					return Binary(state, compare, TypeBool(state), value, ConstantU32(state, 0u));
 				};
-				state.memory_bounds[binding].structured = flag(IR::StructuredBufferBounds, spv::OpINotEqual);
+				auto& bounds = state.memory_bounds[binding];
+				bounds.structured = flag(IR::StructuredBufferBounds, spv::OpINotEqual);
+				if ((buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u) {
+					bounds.swizzle = flag(1u << 14u, spv::OpINotEqual);
+					if (state.program.stage == ShaderType::Compute) bounds.add_tid = flag(1u << 20u, spv::OpINotEqual);
+					bounds.index_stride = EmitBitFieldUExtract(state, word, ConstantU32(state, 16), ConstantU32(state, 2));
+				}
 				const auto raw = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word,
 				                        ConstantU32(state, IR::ExactBufferBounds | IR::BufferStrideMask));
 				state.memory_bounds[binding].raw = Binary(state, spv::OpIEqual, TypeBool(state), raw,
@@ -232,6 +250,7 @@ void EmitMemoryBindings(EmitterState& state) {
 			}
 		}
 	}
+	PrepareLiveFormatBindings(state);
 	std::vector<bool> dynamic_offsets(count);
 	for (uint32_t resource = 0; resource < state.program.info.buffers.size(); ++resource) {
 		if (SharedIndirectBufferResource(state, resource) == UINT32_MAX) continue;
@@ -621,6 +640,9 @@ uint32_t EncodeFormattedStoreComponent(EmitterState& state, const Format::Buffer
 		              EmitBinaryU32(state, spv::OpShiftRightLogical, half,
 		                            ConstantU32(state, 15u - bits)));
 	}
+	if (data_bits == 16u && bits == 16u && info.type == Format::ComponentType::Float) {
+		return EmitAndConstant(state, data, 0xffffu);
+	}
 	if (data_bits == 16u) {
 		if (info.type == Format::ComponentType::Uint) {
 			data = EmitBitFieldUExtract(state, data, ConstantU32(state, 0), ConstantU32(state, 16));
@@ -742,7 +764,7 @@ spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode) {
 }
 
 uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
-                             uint32_t scope) {
+                             uint32_t scope, uint32_t semantics) {
 	const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
 	const auto old    = ctx.state.builder.AllocateId();
 	const bool wide   = inst.GetType() == IR::Type::U64;
@@ -753,33 +775,21 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 		if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap32) {
 			std::swap(desired, comparator);
 		}
-		ctx.state.builder.AddFunction(
-		    spv::OpAtomicCompareExchange, TypeU32(ctx.state), old, pointer,
-		    ConstantU32(ctx.state, scope), ConstantU32(ctx.state, spv::MemorySemanticsMaskNone),
-		    ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), desired, comparator);
+		const auto unequal_semantics =
+		    (semantics & spv::MemorySemanticsAcquireReleaseMask) != 0
+		        ? (semantics & ~spv::MemorySemanticsAcquireReleaseMask) |
+		              spv::MemorySemanticsAcquireMask
+		        : ((semantics & spv::MemorySemanticsReleaseMask) != 0 ? spv::MemorySemanticsMaskNone
+		                                                              : semantics);
+		ctx.state.builder.AddFunction(spv::OpAtomicCompareExchange, TypeU32(ctx.state), old, pointer,
+		                              ConstantU32(ctx.state, scope), ConstantU32(ctx.state, semantics),
+		                              ConstantU32(ctx.state, unequal_semantics), desired, comparator);
 	} else {
 		const auto value = ctx.Arg(inst, inst.NumArgs() - 2);
-		ctx.state.builder.AddFunction(opcode, type, old, pointer,
-		                              ConstantU32(ctx.state, scope),
-		                              ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), value);
+		ctx.state.builder.AddFunction(opcode, type, old, pointer, ConstantU32(ctx.state, scope),
+		                              ConstantU32(ctx.state, semantics), value);
 	}
 	return old;
-}
-
-void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
-	const auto scope  = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
-	const auto memory = [&] {
-		switch (kind) {
-			case IR::ResourceKind::Lds:
-				return state.lds_storage_class == spv::StorageClassStorageBuffer
-				           ? spv::MemorySemanticsUniformMemoryMask
-				           : spv::MemorySemanticsWorkgroupMemoryMask;
-			case IR::ResourceKind::Image: return spv::MemorySemanticsImageMemoryMask;
-			default: return spv::MemorySemanticsUniformMemoryMask;
-		}
-	}();
-	state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, scope),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
 }
 
 namespace {

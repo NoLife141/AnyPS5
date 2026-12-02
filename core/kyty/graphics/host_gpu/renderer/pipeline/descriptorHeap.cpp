@@ -5,6 +5,7 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeapSlots.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
@@ -135,15 +136,44 @@ void DescriptorHeap::CreateRuntimeTableLayout() {
 	properties.pNext = &properties12;
 	m_graphics.physical_device.getProperties2(&properties);
 	const auto&    limits = properties.properties.limits;
-	const uint64_t fixed  = MaxSampledImages;
-	const uint64_t heap   = ShaderRecompiler::IR::ImageHeapCapacity;
+	const uint64_t fixed = MaxSampledImages;
+	uint64_t       heap  = m_graphics.image_heap_capacity;
+	if (heap == 0u) {
+		vk::PhysicalDeviceVulkan12Features features12 {};
+		vk::PhysicalDeviceFeatures2        features {};
+		features.pNext = &features12;
+		m_graphics.physical_device.getFeatures2(&features);
+		const uint32_t device_limit = ImageHeapSlots::DeviceDescriptorLimit({
+		    .max_set_update_after_bind_sampled_images       = properties12.maxDescriptorSetUpdateAfterBindSampledImages,
+		    .max_per_stage_update_after_bind_sampled_images = properties12.maxPerStageDescriptorUpdateAfterBindSampledImages,
+		    .max_per_stage_update_after_bind_resources      = properties12.maxPerStageUpdateAfterBindResources,
+		    .max_update_after_bind_descriptors_in_all_pools = properties12.maxUpdateAfterBindDescriptorsInAllPools,
+		    .sampled_image_update_after_bind                = m_graphics.image_heap_descriptor_indexing &&
+		                                       features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE,
+		    .partially_bound                                = m_graphics.image_heap_descriptor_indexing &&
+		                                       features12.descriptorBindingPartiallyBound == VK_TRUE,
+		    .update_unused_while_pending                    = m_graphics.image_heap_descriptor_indexing &&
+		                                       features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE,
+		});
+		uint64_t       local_budget = m_graphics.GetLocalMemoryUsage().target;
+		if (local_budget == 0u) {
+			const auto& memory = m_graphics.physical_device_memory_properties;
+			for (uint32_t h = 0; h < memory.memoryHeapCount; ++h) {
+				if (memory.memoryHeaps[h].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+					local_budget += memory.memoryHeaps[h].size;
+				}
+			}
+		}
+		heap = ImageHeapSlots::PlanHeapBudget(device_limit, local_budget).effective_capacity;
+	}
 	const auto     room   = [](uint64_t limit, uint64_t used) { return limit > used ? limit - used : uint64_t {0}; };
 	const auto     count  = std::min<uint64_t>(
         {uint64_t {MaxRuntimeTableImages}, room(limits.maxPerStageDescriptorSampledImages, fixed),
 	          room(limits.maxDescriptorSetSampledImages, fixed),
 	          room(properties12.maxPerStageDescriptorUpdateAfterBindSampledImages, fixed + heap),
 	          room(properties12.maxDescriptorSetUpdateAfterBindSampledImages, fixed + heap),
-	          room(limits.maxPerStageResources, fixed + heap), room(properties12.maxPerStageUpdateAfterBindResources, fixed + heap)});
+	          room(limits.maxPerStageResources, fixed + heap + 1u),
+	          room(properties12.maxPerStageUpdateAfterBindResources, fixed + heap + 1u)});
 	if (count < MinRuntimeTableImages) return;
 	const vk::DescriptorBindingFlags flags =
 	    vk::DescriptorBindingFlagBits::ePartiallyBound | vk::DescriptorBindingFlagBits::eVariableDescriptorCount;
@@ -341,9 +371,16 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	if (!m_master_semaphore.IsFree(m_pending_pools.front().second)) {
 		m_master_semaphore.Refresh();
 	}
-	if (m_master_semaphore.IsFree(m_pending_pools.front().second) && Holds(m_pending_pools.front().first.sizes, needs)) {
-		auto pool = std::move(m_pending_pools.front().first);
-		m_pending_pools.pop_front();
+	auto reusable = m_pending_pools.end();
+	for (auto it = m_pending_pools.begin(); it != m_pending_pools.end() && m_master_semaphore.IsFree(it->second); ++it) {
+		if (Holds(it->first.sizes, needs)) {
+			reusable = it;
+			break;
+		}
+	}
+	if (reusable != m_pending_pools.end()) {
+		auto pool = std::move(reusable->first);
+		m_pending_pools.erase(reusable);
 		EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
 		UsePool(std::move(pool));
 	} else if (Holds(DescriptorPoolSizes, needs)) {
@@ -514,15 +551,12 @@ size_t DescriptorHeap::ReclaimOneShotUnderPressure() {
 		    reached, submitted, current, m_one_shot_pools.size(), m_pending_pools.size(), m_table_pending.size()));
 		return 0;
 	}
-	const auto semaphore = m_master_semaphore.Handle();
-	const vk::SemaphoreWaitInfo wait {.semaphoreCount = 1, .pSemaphores = &semaphore, .pValues = &target};
-	constexpr uint64_t WaitNs = 25'000'000;
-	const auto result = m_graphics.device.waitSemaphores(&wait, WaitNs);
-	const size_t reclaimed = result == vk::Result::eSuccess ? ReclaimCompletedPools() : 0;
+	m_master_semaphore.Wait(target);
+	const size_t reclaimed = ReclaimCompletedPools();
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-descriptors] waited for submitted retirement {} (GPU {}, submitted {}, current {}): {}; "
+	    "[kyty-descriptors] waited for submitted retirement {} (GPU {}, submitted {}, current {}); "
 	    "reclaimed {} descriptor pools\n",
-	    target, reached, submitted, current, vk::to_string(result), reclaimed));
+	    target, reached, submitted, current, reclaimed));
 	return reclaimed;
 #else
 	return completed;
@@ -601,7 +635,16 @@ vk::DescriptorSet DescriptorHeap::AllocateOneShot(vk::DescriptorSetLayout layout
 	    vk::to_string(previous_result), counts));
 
 	auto one_shot = TryAllocateOneShot(layout, sizes, next);
-	if (DescriptorMemoryPressure(one_shot.result) && ReclaimOneShotUnderPressure() != 0) {
+	bool trimmed  = false;
+	while (DescriptorMemoryPressure(one_shot.result)) {
+		if (ReclaimOneShotUnderPressure() == 0) {
+			if (trimmed) break;
+			trimmed = true;
+			m_graphics.TrimRecycledImages();
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-descriptors] one-shot {} still failed with {} after every submitted retirement; trimmed recycled images\n",
+			    one_shot.operation, vk::to_string(one_shot.result)));
+		}
 		one_shot = TryAllocateOneShot(layout, sizes, next);
 	}
 	if (one_shot.result != vk::Result::eSuccess) {
@@ -651,8 +694,21 @@ void DescriptorHeap::CreateDescriptorPool(std::span<const vk::DescriptorPoolSize
 	create.pPoolSizes    = sizes.data();
 	Pool pool;
 	pool.sizes.assign(sizes.begin(), sizes.end());
-	EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, pool.pool) !=
-	        vk::Result::eSuccess);
+	auto result  = MemoryTelemetry::Create(m_graphics.device, create, pool.pool);
+	bool trimmed = false;
+	while (DescriptorMemoryPressure(result)) {
+		if (ReclaimOneShotUnderPressure() == 0) {
+			if (trimmed) break;
+			trimmed = true;
+			m_graphics.TrimRecycledImages();
+		}
+		Log::WriteToConsoleAndLog(fmt::format("[kyty-descriptors] descriptor pool creation returned {}; retrying after reclaiming\n",
+		                                      vk::to_string(result)));
+		result = MemoryTelemetry::Create(m_graphics.device, create, pool.pool);
+	}
+	if (result != vk::Result::eSuccess) {
+		EXIT("descriptor pool creation failed: %s with nothing left to reclaim\n", vk::to_string(result).c_str());
+	}
 	UsePool(std::move(pool));
 }
 

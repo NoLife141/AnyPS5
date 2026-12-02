@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLinkedStore.h"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -148,7 +150,7 @@ void GraphicsStageDataRoundTrips() {
     for (uint32_t size = 1; size <= PushData::DwordCount; ++size) {
         const auto v = PushData::StartFor(vertex, size);
         const auto p = PushData::StartFor(pixel, size);
-        Require(v == PushData::NoStart || (v >= PushData::MeshDrawDwordCount && v + size <= pixel),
+        Require(v == PushData::NoStart || (v >= PushData::DrawDwordCount && v + size <= pixel),
                 "vertex data overlaps draw or pixel data");
         Require(p == PushData::NoStart || (p == pixel && p + size <= PushData::DwordCount),
                 "pixel data exceeds push constants");
@@ -186,6 +188,7 @@ void StoredShaderDataLayoutRoundTrips() {
     layout.image_bank_count = 2;
     layout.table_block_dwords = 4;
     layout.clip_plane_dwords = 8;
+    layout.draw_word_count = 2;
     Writer writer;
     IoAll(writer, layout);
     Reader reader {writer.bytes};
@@ -193,8 +196,9 @@ void StoredShaderDataLayoutRoundTrips() {
     IoAll(reader, restored);
     Require(reader.ok && reader.bytes.empty() && restored == layout && !restored.generic_graphics &&
                 restored.ImageBankDword() == layout.ImageBankDword() && restored.TableBlockDword() == layout.TableBlockDword() &&
+                restored.DrawWordDword() == layout.DrawWordDword() &&
                 restored.ShaderDataDwords() == layout.ShaderDataDwords(),
-            "a non-generic module lost the buffer formats or table positions of its shader data");
+            "a non-generic module lost the buffer formats, table positions or draw words of its shader data");
 }
 
 void LinkedComputeStoreServesStoredLayout() {
@@ -494,6 +498,61 @@ void GenericShapeRefusalsNameTheirReason() {
     buffer.written = true;
     Require(refusal(written) == "formatted_buffer_written", "a written formatted buffer was not named");
 
+    const auto direct_formatted = [&](bool written_buffer, bool atomic, bool typed) {
+        auto plan = graphics();
+        plan.stage = ShaderType::Pixel;
+        plan.descriptor_sources.emplace_back().dword_count = 4;
+        auto& resource = plan.info.buffers.emplace_back();
+        resource.source = 0;
+        resource.formatted = true;
+        resource.read = true;
+        resource.written = written_buffer;
+        resource.atomic = atomic;
+        plan.buffer_vector_access.assign(1, true);
+        auto& memory = plan.memory_info.emplace_back();
+        memory.kind = ResourceKind::Buffer;
+        memory.resource = 0;
+        memory.formatted = true;
+        memory.typed = typed;
+        memory.data_format = 4;
+        memory.number_format = 1;
+        return plan;
+    };
+    const auto live_shape = [](const ResourcePlan& plan, ResourceSpecialization& shape) {
+        constexpr auto live = RuntimeBufferAddressing | RuntimeBufferFormat;
+        return GenericGraphicsShape(plan, shape) && shape.buffers.size() == 1 &&
+               (shape.buffers[0].packed_stride & live) == live;
+    };
+    ResourceSpecialization live;
+    Require(live_shape(direct_formatted(true, false, false), live),
+            "a direct formatted buffer written through its live format was refused");
+    Require(live_shape(direct_formatted(false, false, false), live),
+            "a direct formatted buffer read through its live format was refused");
+    Require(refusal(direct_formatted(true, true, false)) == "formatted_buffer_atomic",
+            "an atomic formatted buffer was not named");
+    const auto typed_write = refusal(direct_formatted(true, false, true));
+    Require(typed_write == "formatted_buffer_written",
+            ("a typed formatted write without a live format was not named: " + typed_write).c_str());
+
+    const auto bind = [&](bool typed, uint64_t base, uint32_t records, uint32_t format) {
+        const auto plan = direct_formatted(false, false, typed);
+        ResourceSpecialization shape;
+        if (!GenericGraphicsShape(plan, shape)) return false;
+        ResourceSnapshot snapshot;
+        auto& value = snapshot.buffers.emplace_back();
+        value.dword_count = 4;
+        value.dwords[0] = static_cast<uint32_t>(base);
+        value.dwords[1] = static_cast<uint32_t>(base >> 32u) | (2u << 16u);
+        value.dwords[2] = records;
+        value.dwords[3] = 0xfacu | (format << 12u) | (1u << 24u);
+        return BindGenericGraphics(plan, snapshot, shape, shape);
+    };
+    Require(bind(false, 0x10002u, 4, 11), "a live 16-bit format two bytes into a word did not bind the generic form");
+    Require(!bind(false, 0x10000u, 4, 0), "a populated buffer with an unknown live format bound the generic form");
+    Require(bind(false, 0x10000u, 0, 0), "an empty buffer with an unknown live format did not bind the generic form");
+    Require(!bind(true, 0x10002u, 4, 20), "a typed formatted buffer two bytes into a word bound the generic form");
+    Require(bind(true, 0x10000u, 4, 20), "an aligned typed formatted buffer did not bind the generic form");
+
     auto compute = graphics();
     compute.stage = ShaderType::Compute;
     Require(refusal(compute) == "stage", "a compute stage was not named");
@@ -643,7 +702,8 @@ void GenericScalarTableHeap() {
     ResourceSpecialization shape;
     const char* reason = nullptr;
     Require(GenericGraphicsShape(plan, shape, &reason), "an image of a bounded scalar table was refused");
-    Require(shape.images.size() == 10, "a scalar table image does not get one heap view per fixed kind");
+    Require(shape.images.size() == 11,
+            "a scalar table image does not get one heap view per fixed kind, nor the direct image three");
     Require(shape.images[0].heap && shape.images[0].indirect_root == 0 && shape.images[0].indirect_mapping_offset == 4 &&
                 shape.images[0].indirect_search_iterations == 0 && !shape.images[0].cube &&
                 shape.images[0].numeric_class == Prospero::TextureNumericClass::Float,
@@ -658,16 +718,25 @@ void GenericScalarTableHeap() {
                     child.numeric_class == kinds[kind].first && child.cube == kinds[kind].second,
                 "a heap view is not the fixed kind of its arm");
     }
-    Require(shape.images[1].indirect_root == 1 && shape.images[8].indirect_root == 1 && shape.images[9].indirect_root == 1,
-            "the direct image lost its typed banks after the heap views");
+    Require(shape.images[1].heap && shape.images[1].indirect_root == 1 && shape.images[1].indirect_mapping_offset == 7 &&
+                shape.images[1].numeric_class == Prospero::TextureNumericClass::Float && !shape.images[1].cube,
+            "the direct image does not read its own heap words after those of the table");
+    const std::array<Prospero::TextureNumericClass, 3> direct_kinds {
+        Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint, Prospero::TextureNumericClass::Sint};
+    for (uint32_t kind = 0; kind < direct_kinds.size(); ++kind) {
+        const auto& child = shape.images[8 + kind];
+        Require(child.heap && child.indirect_root == 1 && child.indirect_mapping_offset == 7 &&
+                    child.numeric_class == direct_kinds[kind] && !child.cube,
+                "a heap view of the direct image is not the fixed kind of its arm");
+    }
 
     ResourceSpecialization flat;
-    Require(GenericGraphicsShape(plan_of(ImageDimension::Dim2D), flat) && flat.images.size() == 7,
-            "a 2D scalar table image does not get three heap views");
+    Require(GenericGraphicsShape(plan_of(ImageDimension::Dim2D), flat) && flat.images.size() == 8,
+            "a 2D scalar table image and a direct image do not get three heap views each");
     auto compared = plan_of(ImageDimension::Dim2DArray);
     compared.info.images[0].depth_compare = true;
     ResourceSpecialization depth;
-    Require(GenericGraphicsShape(compared, depth) && depth.images.size() == 6 &&
+    Require(GenericGraphicsShape(compared, depth) && depth.images.size() == 7 &&
                 depth.images[2].numeric_class == Prospero::TextureNumericClass::Float &&
                 depth.images[3].numeric_class == Prospero::TextureNumericClass::Float,
             "a compared scalar table image is not limited to float views");
@@ -695,8 +764,7 @@ void GenericScalarTableHeap() {
 
     const auto live_of = [&] {
         ResourceSpecialization live;
-        live.images.assign(shape.images.begin(), shape.images.begin() + 8);
-        live.images[1].indirect_root = ImageResource::NoIndirectImage;
+        live.images = shape.images;
         return live;
     };
     const auto snapshot_of = [](size_t images) {
@@ -705,28 +773,28 @@ void GenericScalarTableHeap() {
         snapshot.images[1].dwords[0] = 7;
         return snapshot;
     };
-    auto snapshot = snapshot_of(8);
+    auto snapshot = snapshot_of(11);
     Require(BindGenericGraphics(plan, snapshot, live_of(), shape), "fixed heap views were refused");
     Require(snapshot.images.size() == shape.images.size() && snapshot.images[1].dwords[0] == 7,
             "the direct image moved during the generic binding of heap views");
 
     auto moved = live_of();
     for (uint32_t i: {0u, 2u, 3u, 4u, 5u, 6u, 7u}) moved.images[i].indirect_mapping_offset = 5;
-    snapshot = snapshot_of(8);
+    snapshot = snapshot_of(11);
     Require(!BindGenericGraphics(plan, snapshot, moved, shape), "heap slots at another offset were bound");
 
     auto swapped = live_of();
     std::swap(swapped.images[2], swapped.images[4]);
-    snapshot = snapshot_of(8);
+    snapshot = snapshot_of(11);
     Require(!BindGenericGraphics(plan, snapshot, swapped, shape), "heap views in another kind order were bound");
 
     auto fewer = live_of();
     fewer.images.pop_back();
-    snapshot = snapshot_of(7);
+    snapshot = snapshot_of(10);
     Require(!BindGenericGraphics(plan, snapshot, fewer, shape), "a missing heap view was bound");
 }
 
-void GenericLargeImageTables() {
+void GenericImageTablesThroughHeap() {
     using ShaderRecompiler::Decoder::ImageDimension;
     struct Root {
         ImageDimension dimension;
@@ -763,191 +831,97 @@ void GenericLargeImageTables() {
         direct.dimension = ImageDimension::Dim2D;
         return plan;
     };
+    const auto table_form = [](const ResourcePlan& plan, const ResourceSpecialization& shape) {
+        const auto roots = plan.info.images.size() - 1u;
+        if (shape.images.size() != plan.info.images.size() + roots + 3u) return false;
+        for (uint32_t i = 0; i < roots; ++i) {
+            const auto& root  = shape.images[i];
+            const auto& child = shape.images[plan.info.images.size() + i];
+            const auto  offset = 4u + 3u * i;
+            if (!root.heap || root.indirect_root != i || root.indirect_mapping_offset != offset || root.table_capacity != 0u ||
+                root.table != ImageResource::NoImageTable || root.cube || root.indirect_search_iterations != 0u ||
+                !child.heap || child.indirect_root != i || child.indirect_mapping_offset != offset ||
+                child.table_capacity != 0u || child.numeric_class != Prospero::TextureNumericClass::Float ||
+                child.cube != plan.info.images[i].cube || child.skip_degamma)
+                return false;
+        }
+        const auto direct = static_cast<uint32_t>(roots);
+        const auto offset = 4u + 3u * direct;
+        const auto& view  = shape.images[direct];
+        if (!view.heap || view.indirect_root != direct || view.indirect_mapping_offset != offset || view.table_capacity != 0u)
+            return false;
+        const std::array<Prospero::TextureNumericClass, 3> kinds {
+            Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint, Prospero::TextureNumericClass::Sint};
+        for (uint32_t kind = 0; kind < kinds.size(); ++kind) {
+            const auto& child = shape.images[2 * roots + 1 + kind];
+            if (!child.heap || child.indirect_root != direct || child.indirect_mapping_offset != offset ||
+                child.numeric_class != kinds[kind] || child.cube)
+                return false;
+        }
+        return true;
+    };
     const auto plan = plan_of({{ImageDimension::Dim2DArray, false}, {ImageDimension::Dim2D, false},
                                {ImageDimension::Dim2D, false}, {ImageDimension::Dim2DArray, true}});
-    ResourceSpecialization small;
-    Require(GenericGraphicsShape(plan, small) && small.images.size() == 7 && small.images[0].table_capacity == 256 &&
-                small.images[3].table_capacity == 256,
-            "a table without a recorded capacity does not keep the smallest tier");
-    const std::array<uint32_t, 5> tier_recorded {512, 512, 512, 512, 0};
-    ResourceSpecialization tier;
-    Require(GenericGraphicsShape(plan, tier, nullptr, tier_recorded) && tier.images[0].table_capacity == 512 &&
-                tier.images[2].table_capacity == 512,
-            "a table recorded below the ceiling floor does not keep its recorded tier");
-    const std::array<uint32_t, 4> large_recorded {32768, 32768, 0, 32768};
     ResourceSpecialization shape;
-    Require(GenericGraphicsShape(plan, shape, nullptr, large_recorded),
-            "a pixel stage with a table of images was refused");
-    Require(shape.images.size() == 7, "the table images gained views or the direct image lost its typed banks");
-    for (uint32_t i = 0; i < 4; ++i) {
-        Require(shape.images[i].table == 0 && shape.images[i].table_capacity == 65536 &&
-                    shape.images[i].table_entry_mask == 0x7ffffffu &&
-                    shape.images[i].cube == plan.info.images[i].cube,
-                "a generic table image does not take the ceiling capacity");
-    }
+    const char* reason = nullptr;
+    Require(GenericGraphicsShape(plan, shape, &reason), "a pixel stage with a table of images was refused");
+    Require(table_form(plan, shape),
+            "a table image does not read one fixed float heap view at a fixed offset, without a table capacity");
+    ResourceSpecialization again;
+    Require(GenericGraphicsShape(plan, again) && again == shape, "the generic form of a table depends on more than the program");
 
-    const auto texture = [](uint32_t entry, uint32_t format, uint32_t type) {
-        DescriptorValue value {.dword_count = 8};
-        value.dwords = {0x1000u + entry, (format << 20u) | (3u << 30u), 15u, 0xfacu | (type << 28u), 0u, 0u, 0u, 0u};
-        return value;
-    };
-    constexpr uint32_t Format8888UNorm = 56;
-    constexpr uint32_t Format8888UInt = 60;
-    constexpr uint32_t Type2D = 9;
-    constexpr uint32_t TypeCube = 11;
-    constexpr uint32_t Type2DArray = 13;
-    const auto table_of = [&](uint32_t slots) {
-        auto table = std::make_shared<ImageTableSnapshot>();
-        table->slots.push_back({.dword_count = 8});
-        for (uint32_t slot = 1; slot < slots; ++slot) {
-            const uint32_t type = slot % 3u == 0u ? TypeCube : slot % 3u == 1u ? Type2D : Type2DArray;
-            table->slots.push_back(texture(slot, slot % 7u == 0u ? Format8888UInt : Format8888UNorm, type));
-        }
-        table->mapping.assign(slots + 1u, 0u);
-        table->mapping[0] = slots;
-        for (uint32_t entry = 0; entry < slots; ++entry) table->mapping[entry + 1u] = entry;
-        return table;
-    };
-    constexpr uint32_t Mapping = 547;
-    const auto live_of = [&](uint32_t capacity) {
+    const auto live_of = [&] {
         ResourceSpecialization live;
-        live.images.assign(shape.images.begin(), shape.images.begin() + 5);
-        for (uint32_t i = 0; i < 4; ++i) {
-            live.images[i].table_capacity = capacity;
-            live.images[i].table_mapping_offset = Mapping;
-        }
-        live.images[4].indirect_root = ImageResource::NoIndirectImage;
+        live.images = shape.images;
         return live;
     };
-    const auto snapshot_of = [](std::shared_ptr<ImageTableSnapshot> table) {
+    const auto snapshot_of = [](size_t images) {
         ResourceSnapshot snapshot;
-        snapshot.images.resize(5, {.dword_count = 8});
+        snapshot.images.resize(images, {.dword_count = 8});
         snapshot.images[4].dwords[0] = 9;
-        snapshot.image_tables.push_back(std::move(table));
         return snapshot;
     };
-    for (const uint32_t slots: {200u, 32768u, 65536u}) {
-        auto snapshot = snapshot_of(table_of(slots));
-        Require(BindGenericGraphics(plan, snapshot, live_of(std::max(256u, std::bit_ceil(slots))), shape),
-                "a live table of mixed kinds within the ceiling was refused by the generic form");
-        Require(snapshot.graphics_image_banks.size() >= 4 &&
-                    std::all_of(snapshot.graphics_image_banks.begin(), snapshot.graphics_image_banks.begin() + 4,
-                                [](uint32_t bank) { return bank == Mapping; }) &&
-                    snapshot.images[4].dwords[0] == 9,
-                "the generic form does not read each table mapping at run time");
-    }
+    auto snapshot = snapshot_of(12);
+    Require(BindGenericGraphics(plan, snapshot, live_of(), shape), "fixed table heap views were refused");
+    Require(snapshot.images.size() == shape.images.size() && snapshot.images[4].dwords[0] == 9,
+            "the direct image moved during the generic binding of table heap views");
 
-    auto unrecorded = snapshot_of(table_of(32768u));
-    Require(!BindGenericGraphics(plan, unrecorded, live_of(32768u), small),
-            "a live table past the tier of a small generic form was bound");
+    auto moved = live_of();
+    for (uint32_t i: {1u, 6u}) moved.images[i].indirect_mapping_offset = 5;
+    snapshot = snapshot_of(12);
+    Require(!BindGenericGraphics(plan, snapshot, moved, shape), "table heap slots at another offset were bound");
 
-    auto oversized = snapshot_of(table_of(65537u));
-    Require(!BindGenericGraphics(plan, oversized, live_of(131072u), shape), "a table past the ceiling was bound");
-
-    auto other_table = live_of(32768u);
-    other_table.images[2].table = 1;
-    auto two = snapshot_of(table_of(32768u));
-    two.image_tables.push_back(two.image_tables.front());
-    Require(!BindGenericGraphics(plan, two, other_table, shape), "an image of another table was bound");
-
-    auto uint_view = live_of(32768u);
-    uint_view.images[1].numeric_class = Prospero::TextureNumericClass::Uint;
-    auto snapshot = snapshot_of(table_of(32768u));
+    auto uint_view = live_of();
+    uint_view.images[6].numeric_class = Prospero::TextureNumericClass::Uint;
+    snapshot = snapshot_of(12);
     Require(!BindGenericGraphics(plan, snapshot, uint_view, shape), "a table read as integers was bound as float");
 
-    auto flat_cube = live_of(32768u);
-    flat_cube.images[3].cube = false;
-    snapshot = snapshot_of(table_of(32768u));
+    auto flat_cube = live_of();
+    flat_cube.images[8].cube = false;
+    snapshot = snapshot_of(12);
     Require(!BindGenericGraphics(plan, snapshot, flat_cube, shape), "a cube table image was bound as a flat array");
 
-    auto empty_mapping = table_of(32768u);
-    empty_mapping->mapping.resize(1);
-    snapshot = snapshot_of(empty_mapping);
-    Require(!BindGenericGraphics(plan, snapshot, live_of(32768u), shape), "a table without a mapping was bound");
+    auto fewer = live_of();
+    fewer.images.pop_back();
+    snapshot = snapshot_of(11);
+    Require(!BindGenericGraphics(plan, snapshot, fewer, shape), "a missing table heap view was bound");
 
-    const auto crowded_plan = plan_of({{ImageDimension::Dim2D, false}, {ImageDimension::Dim2D, false, true},
-                                       {ImageDimension::Dim2DArray, true}, {ImageDimension::Dim3D, false}});
-    const std::array<uint32_t, 1> crowded_recorded {16384};
-    ResourceSpecialization crowded;
-    Require(GenericGraphicsShape(crowded_plan, crowded, nullptr, large_recorded) &&
-                crowded.images[0].table_capacity == 32768 && crowded.images[3].table_capacity == 32768,
-            "four table bindings, one of them compared, do not halve the capacity to stay within the budget");
-    ResourceSpecialization below;
-    Require(GenericGraphicsShape(crowded_plan, below, nullptr, crowded_recorded) &&
-                below.images[0].table_capacity == 16384,
-            "a crowded table recorded below the ceiling floor does not keep its tier");
-    const std::array<uint32_t, 1> ceiling_recorded {65536};
-    ResourceSpecialization recorded_ceiling;
-    Require(GenericGraphicsShape(crowded_plan, recorded_ceiling, nullptr, ceiling_recorded) &&
-                recorded_ceiling.images[0].table_capacity == 32768 && recorded_ceiling.images[3].table_capacity == 32768,
-            "four table bindings recorded at the ceiling are given past the sampled image budget");
+    auto table_form_live = live_of();
+    table_form_live.images[2].heap = false;
+    table_form_live.images[2].table = 0;
+    table_form_live.images[2].table_capacity = 65536;
+    snapshot = snapshot_of(12);
+    Require(!BindGenericGraphics(plan, snapshot, table_form_live, shape), "a table bound through a descriptor array was bound");
 
-    const auto degamma_plan = plan_of({{ImageDimension::Dim2D, false}, {ImageDimension::Dim2D, false, false, true},
-                                       {ImageDimension::Dim2DArray, false}, {ImageDimension::Dim2DArray, true, false, true}});
-    ResourceSpecialization degamma;
-    Require(GenericGraphicsShape(degamma_plan, degamma, nullptr, ceiling_recorded) &&
-                degamma.images[0].table_capacity == 32768 && !degamma.images[0].skip_degamma &&
-                degamma.images[1].skip_degamma && degamma.images[3].skip_degamma,
-            "table images that skip degamma are not counted as bindings of their own");
     const auto wide_plan = plan_of({{ImageDimension::Dim1D, false}, {ImageDimension::Dim1D, false, false, true},
                                     {ImageDimension::Dim2D, false}, {ImageDimension::Dim2D, false, false, true},
                                     {ImageDimension::Dim2DArray, true}, {ImageDimension::Dim3D, false},
                                     {ImageDimension::Dim3D, false, false, true}, {ImageDimension::Dim2D, false, true}});
     ResourceSpecialization wide;
-    Require(GenericGraphicsShape(wide_plan, wide, nullptr, ceiling_recorded) && wide.images.size() == 11 &&
-                std::all_of(wide.images.begin(), wide.images.begin() + 8,
-                            [](const auto& image) { return image.table_capacity == 16384; }) &&
-                wide.images[0].dimension == ImageDimension::Dim1D && wide.images[5].dimension == ImageDimension::Dim3D,
-            "eight 1D, 2D, cube, 3D, compared and degamma table bindings recorded at the ceiling exceed the budget");
-
-    constexpr uint32_t Type1D = 8;
-    constexpr uint32_t Type3D = 10;
-    const auto mixed_of = [&](uint32_t slots) {
-        auto table = std::make_shared<ImageTableSnapshot>();
-        table->slots.push_back({.dword_count = 8});
-        constexpr std::array<uint32_t, 5> types {Type1D, Type2D, Type3D, TypeCube, Type2DArray};
-        for (uint32_t slot = 1; slot < slots; ++slot)
-            table->slots.push_back(texture(slot, slot % 7u == 0u ? Format8888UInt : Format8888UNorm, types[slot % types.size()]));
-        table->mapping.assign(slots + 1u, 0u);
-        table->mapping[0] = slots;
-        for (uint32_t entry = 0; entry < slots; ++entry) table->mapping[entry + 1u] = entry;
-        return table;
-    };
-    const auto wide_live = [&](const ResourceSpecialization& generic, uint32_t capacity) {
-        ResourceSpecialization live;
-        live.images.assign(generic.images.begin(), generic.images.begin() + 9);
-        for (uint32_t i = 0; i < 8; ++i) {
-            live.images[i].table_capacity = capacity;
-            live.images[i].table_mapping_offset = Mapping;
-        }
-        live.images[8].indirect_root = ImageResource::NoIndirectImage;
-        return live;
-    };
-    const auto wide_snapshot = [&](uint32_t slots) {
-        ResourceSnapshot snapshot;
-        snapshot.images.resize(9, {.dword_count = 8});
-        snapshot.image_tables.push_back(mixed_of(slots));
-        return snapshot;
-    };
-    for (const uint32_t slots: {300u, 16384u}) {
-        auto wide_table = wide_snapshot(slots);
-        Require(BindGenericGraphics(wide_plan, wide_table, wide_live(wide, std::max(256u, std::bit_ceil(slots))), wide) &&
-                    std::all_of(wide_table.graphics_image_banks.begin(), wide_table.graphics_image_banks.begin() + 8,
-                                [](uint32_t bank) { return bank == Mapping; }),
-                "a live table of 1D, 3D and cube textures was refused by 1D, 3D and degamma table images");
-    }
-    auto past_budget = wide_snapshot(16385u);
-    Require(!BindGenericGraphics(wide_plan, past_budget, wide_live(wide, 32768u), wide),
-            "a table past the capacity given within the budget was bound");
-    auto flipped = wide_live(wide, 512u);
-    flipped.images[1].skip_degamma = false;
-    auto flipped_table = wide_snapshot(300u);
-    Require(!BindGenericGraphics(wide_plan, flipped_table, flipped, wide),
-            "a table image read with degamma was bound by a generic view that skips it");
-    auto flat = wide_live(wide, 512u);
-    flat.images[5].dimension = ImageDimension::Dim2D;
-    auto flat_table = wide_snapshot(300u);
-    Require(!BindGenericGraphics(wide_plan, flat_table, flat, wide), "a 3D table image was bound as 2D");
+    Require(GenericGraphicsShape(wide_plan, wide) && table_form(wide_plan, wide) &&
+                wide.images[0].dimension == ImageDimension::Dim1D && wide.images[5].dimension == ImageDimension::Dim3D &&
+                wide.images[9 + 5].dimension == ImageDimension::Dim3D && wide.images[9 + 4].cube,
+            "1D, 2D, cube, 3D, compared and degamma table images do not each read one float heap view");
 }
 
 void SpeculationCoveredByRequestedLibraries() {
@@ -993,8 +967,12 @@ void SpeculationCoveredByRequestedLibraries() {
             "libraries of another rasterization covered a speculation");
     auto sampled = speculative;
     sampled.static_params.samples = 4;
-    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
-            "libraries of another sample count covered a speculation");
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
+            "libraries of another sample count did not cover a speculation that does not shade each sample");
+    auto shaded = sampled;
+    shaded.static_params.sample_shading_enable = true;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, shaded, stages, nullptr),
+            "libraries without sample shading covered a speculation that shades each sample");
 }
 
 
@@ -1020,8 +998,10 @@ void RecordedGenericPipelinesServeNewOutputStates() {
             "a mixed recorded pipeline did not ask for its libraries");
     Require(!RecordedLibrariesWanted({nullptr, nullptr, nullptr, &pixel}),
             "a recorded pipeline without a vertex stage asked for libraries it cannot link");
-    Require(!RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, nullptr}),
-            "a recorded pipeline without a pixel stage asked for libraries it cannot link");
+    Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, nullptr}),
+            "a generic recorded pipeline without a pixel stage did not ask for its pre-rasterization library");
+    Require(!RecordedLibrariesWanted({&vertex, nullptr, nullptr, nullptr}),
+            "an exact recorded pipeline without a pixel stage asked for libraries ahead");
 
     const std::array<const ShaderModule*, 4> stages {&generic_vertex, nullptr, nullptr, &pixel};
     HW::Context context;
@@ -1058,8 +1038,13 @@ void RecordedGenericPipelinesServeNewOutputStates() {
             "the recorded libraries served another rasterization");
     auto sampled = recorded;
     sampled.static_params.samples = 4;
-    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
-            "the recorded libraries served another sample count");
+    sampled.static_params.alpha_to_coverage_enable = true;
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
+            "the recorded libraries did not serve another sample count and alpha to coverage without sample shading");
+    auto shaded = sampled;
+    shaded.static_params.sample_shading_enable = true;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, shaded, stages, nullptr),
+            "the recorded libraries served a draw that shades each sample");
     auto other_pixel = recorded;
     other_pixel.stage_ids[3] = 4;
     Require(!LibraryStateRequested(pre_rasterization, fragment_shader, other_pixel,
@@ -1123,18 +1108,21 @@ void LibraryLayoutKeysFollowTheirOwnStage() {
 }
 
 void StageLibraryStatesFollowTheRecordedPipelines() {
-    const auto recorded = [](bool clip, vk::PolygonMode polygon, uint32_t samples, bool coverage) {
+    const auto recorded = [](bool clip, vk::PolygonMode polygon, uint32_t samples, bool coverage,
+                             bool shading = false) {
         GraphicsPipelineKey key {};
         key.static_params.depth_clip_enable        = clip;
         key.static_params.polygon_mode             = polygon;
         key.static_params.samples                  = samples;
         key.static_params.alpha_to_coverage_enable = coverage;
+        key.static_params.sample_shading_enable    = shading;
         return key;
     };
     std::vector<GraphicsPipelineKey> keys;
     for (int i = 0; i < 700; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 1, false));
     for (int i = 0; i < 200; i++) keys.push_back(recorded(false, vk::PolygonMode::eFill, 1, false));
-    for (int i = 0; i < 80; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true));
+    for (int i = 0; i < 80; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true, true));
+    for (int i = 0; i < 60; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 4, true));
     keys.push_back(recorded(false, vk::PolygonMode::eLine, 1, true));
     keys.push_back(recorded(true, vk::PolygonMode::ePoint, 1, false));
     const auto states = ChooseStageLibraryStates(keys);
@@ -1149,8 +1137,9 @@ void StageLibraryStatesFollowTheRecordedPipelines() {
     Require(states.fragment.size() == 2, "the fragment states over the share were not kept");
     Require(states.fragment[0].static_params.samples == 1 && !states.fragment[0].static_params.alpha_to_coverage_enable,
             "the most recorded fragment state is not first");
-    Require(states.fragment[1].static_params.samples == 4 && states.fragment[1].static_params.alpha_to_coverage_enable,
-            "the second fragment state is not the second most recorded");
+    const auto& second = states.fragment[1].static_params;
+    Require(second.samples == 4 && second.alpha_to_coverage_enable && second.sample_shading_enable,
+            "the second fragment state is not the second most recorded one that changes the fragment shader library");
     const auto rare = ChooseStageLibraryStates(std::vector<GraphicsPipelineKey>(
         {recorded(true, vk::PolygonMode::eFill, 1, false), recorded(true, vk::PolygonMode::eFill, 1, false)}));
     Require(rare.pre_rasterization.size() == 1 && rare.fragment.size() == 1, "a single recorded state was not kept alone");
@@ -1162,6 +1151,42 @@ void StageLibraryStatesFollowTheRecordedPipelines() {
     Require(none.pre_rasterization.size() == 1 && none.fragment.size() == 1 &&
                 none.pre_rasterization[0].static_params.depth_clip_enable && none.fragment[0].static_params.samples == 1,
             "without recorded pipelines the default state is not prepared");
+}
+
+void GraphicsCompilesAfterTheFirstDrawAreDefects() {
+    using namespace std::chrono_literals;
+    using GraphicsDefects::Kind;
+    Require(!GraphicsDefects::Drawing() && GraphicsDefects::Total() == 0, "graphics defects were counted before any draw");
+    GraphicsDefects::Note(Kind::FragmentShader, "recorded", 1600ms, 1);
+    Require(GraphicsDefects::Total() == 0, "a library compiled at startup was counted as a defect");
+    GraphicsDefects::NoteDrawing();
+    GraphicsDefects::Note(Kind::FragmentShader, "link", 1500ms, 1);
+    GraphicsDefects::Note(Kind::PreRasterization, "ahead", 800ms, 2);
+    GraphicsDefects::Note(Kind::Whole, "whole-no-pixel", 2000ms, 3);
+    Require(GraphicsDefects::Count(Kind::FragmentShader) == 1 && GraphicsDefects::Count(Kind::PreRasterization) == 1 &&
+                GraphicsDefects::Count(Kind::Whole) == 1 && GraphicsDefects::Total() == 3,
+            "graphics compiles after the first draw are not each counted as a defect of their kind");
+    Require(GraphicsDefects::Summary() ==
+                "graphics compiles after the first draw: 3 pr 1 (800.0 ms) fs 1 (1500.0 ms) whole 1 (2000.0 ms)",
+            "the defect summary does not report each kind with its driver time");
+    static std::vector<std::pair<std::uint32_t, std::uint64_t>> reported;
+    GraphicsDefects::SetReport([](std::uint32_t kind, std::uint64_t shader) noexcept { reported.emplace_back(kind, shader); });
+    GraphicsDefects::NoteTranslation(true, 400ms, 4, 0x41, 0x42);
+    GraphicsDefects::NoteTranslation(false, 100ms, 5, 0x51, 0);
+    const std::array<std::uint64_t, 4> plain_pixel {0x61, 0, 0, 0x42};
+    GraphicsDefects::Note(Kind::FragmentShader, "link", 300ms, 4, plain_pixel);
+    const std::array<std::uint64_t, 4> whole {0x51, 0, 0, 0x71};
+    GraphicsDefects::Note(Kind::Whole, "whole", 200ms, 5, whole);
+    GraphicsDefects::Note(Kind::FragmentShader, "link", 50ms, 4, plain_pixel);
+    GraphicsDefects::SetReport(nullptr);
+    Require(GraphicsDefects::Count(Kind::FragmentShader) == 3 && GraphicsDefects::Count(Kind::PreRasterization) == 2 &&
+                GraphicsDefects::Count(Kind::Whole) == 1 && GraphicsDefects::Total() == 6,
+            "a translated stage and the first library or pipeline its draw builds must count as one defect");
+    Require(reported == std::vector<std::pair<std::uint32_t, std::uint64_t>> {{1, 4}, {0, 5}, {1, 4}},
+            "each counted graphics defect must reach the run report with its kind and shader");
+    Require(GraphicsDefects::Summary() ==
+                "graphics compiles after the first draw: 6 pr 2 (900.0 ms) fs 3 (2250.0 ms) whole 1 (2200.0 ms)",
+            "the compile time after a translation must add to its kind without counting again");
 }
 
 void StoreCodecRoundTrips() {
@@ -1334,13 +1359,14 @@ int main() {
     GenericShapeRefusalsNameTheirReason();
     GenericSelectedCandidates();
     GenericScalarTableHeap();
-    GenericLargeImageTables();
+    GenericImageTablesThroughHeap();
     SpeculationCoveredByRequestedLibraries();
     RecordedGenericPipelinesServeNewOutputStates();
     TableGraphicsModuleRoundTrips();
     NativeGraphicsRequiresExactTableStages();
     StoredComputeModuleSelection();
     LinkedComputeStoreServesStoredLayout();
+    GraphicsCompilesAfterTheFirstDrawAreDefects();
     StoreCodecRoundTrips();
     std::puts("kyty_shim_shader_store_encode: ok");
     return 0;

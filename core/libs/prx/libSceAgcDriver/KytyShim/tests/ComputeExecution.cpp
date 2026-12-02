@@ -11,6 +11,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <spirv-tools/libspirv.hpp>
+#include <spirv/unified1/spirv.hpp>
 
 #include <algorithm>
 #include <array>
@@ -22,12 +23,15 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
+
+bool ReadHostMemory(void*, uint64_t address, std::span<uint32_t> values);
 
 namespace {
 
@@ -83,6 +87,8 @@ struct Gpu {
 	uint32_t                           max_compute_subgroups = 0;
 	bool                               subgroup_control = false;
 	bool                               shader_float16 = false;
+	bool                               subgroup_extended_types = false;
+	bool                               maximal_reconvergence = false;
 	std::string                        name;
 };
 
@@ -153,6 +159,24 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 	features.pNext   = &features11;
 	gpu.physical.getFeatures2(&features);
 	gpu.shader_float16 = features12.shaderFloat16 == VK_TRUE;
+	gpu.subgroup_extended_types = features12.shaderSubgroupExtendedTypes == VK_TRUE;
+	const auto extensions = Checked(gpu.physical.enumerateDeviceExtensionProperties(), "device extension enumeration");
+	const bool reconvergence_listed = std::ranges::any_of(extensions, [](const vk::ExtensionProperties& extension) {
+		return std::string_view(extension.extensionName.data()) == VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME;
+	});
+	vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence;
+	if (reconvergence_listed) {
+		vk::PhysicalDeviceFeatures2 query;
+		query.pNext = &reconvergence;
+		gpu.physical.getFeatures2(&query);
+		reconvergence.pNext = nullptr;
+	}
+	gpu.maximal_reconvergence = reconvergence.shaderMaximalReconvergence == VK_TRUE;
+	if (gpu.maximal_reconvergence) {
+		reconvergence.pNext = features.pNext;
+		features.pNext      = &reconvergence;
+	}
+	const std::array<const char*, 1> reconvergence_extension {VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME};
 	features13.robustImageAccess = VK_FALSE;
 	features.features.robustBufferAccess = VK_FALSE;
 
@@ -165,6 +189,10 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 	device_info.pNext                = &features;
 	device_info.queueCreateInfoCount = 1;
 	device_info.pQueueCreateInfos    = &queue_info;
+	if (gpu.maximal_reconvergence) {
+		device_info.enabledExtensionCount   = 1;
+		device_info.ppEnabledExtensionNames = reconvergence_extension.data();
+	}
 	gpu.device                       = Checked(gpu.physical.createDevice(device_info), "device creation");
 	dispatch.init(gpu.device);
 	gpu.queue  = gpu.device.getQueue(gpu.family, 0);
@@ -214,9 +242,12 @@ HostBuffer CreateHostBuffer(const Gpu& gpu, uint64_t bytes,
 	for (uint32_t type = 0; type < gpu.memory.memoryTypeCount && !result.memory; type++) {
 		if ((needs.memoryTypeBits >> type & 1u) == 0u || (gpu.memory.memoryTypes[type].propertyFlags & flags) != flags)
 			continue;
+		vk::MemoryAllocateFlagsInfo addressable;
+		addressable.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
 		vk::MemoryAllocateInfo allocate;
 		allocate.allocationSize  = needs.size;
 		allocate.memoryTypeIndex = type;
+		if (usage & vk::BufferUsageFlagBits::eShaderDeviceAddress) allocate.pNext = &addressable;
 		result.memory            = Checked(gpu.device.allocateMemory(allocate), "memory allocation");
 	}
 	Require(static_cast<bool>(result.memory), "the device has no host-visible memory for a buffer");
@@ -412,6 +443,13 @@ std::array<uint32_t, 4> BufferDescriptor(const void* data, uint32_t records, uin
 	        word3};
 }
 
+struct SharedModule {
+	std::vector<uint32_t>                             spirv;
+	std::optional<Recompiler::IR::CompiledShaderInfo> info;
+	Recompiler::IR::ResourceSpecialization            specialization;
+	uint32_t                                          compiles = 0;
+};
+
 struct Dispatch {
 	const char*                        name = nullptr;
 	std::span<const uint32_t>          code;
@@ -420,7 +458,7 @@ struct Dispatch {
 	uint32_t                           wave_size = WaveSize;
 	std::optional<uint32_t>            sampler_word;
 	bool                               cube_array = false;
-	std::vector<uint8_t>*              image_texels = nullptr;
+	std::vector<uint32_t>*             image_texels = nullptr;
 	const Recompiler::Spirv::Profile*  profile = nullptr;
 	bool                               fallback     = false;
 	bool*                              runtime_format = nullptr;
@@ -430,6 +468,15 @@ struct Dispatch {
 	std::vector<std::pair<uint32_t, uint32_t>>* storage_texels = nullptr;
 	bool*                              refused        = nullptr;
 	bool*                              runtime_read   = nullptr;
+	bool                               specialize_buffers = false;
+	bool                               thread_dimensions  = false;
+	bool                               indirect_threads   = false;
+	uint32_t                           extent             = 0;
+	std::vector<uint32_t>*             spirv              = nullptr;
+	bool                               read_memory        = false;
+	bool                               scalar_reads_feed  = false;
+	SharedModule*                      shared             = nullptr;
+	std::span<const uint32_t>          function_code;
 };
 
 struct ClassTexture {
@@ -480,6 +527,8 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	compute.wave_size          = dispatch.wave_size;
 	compute.host_subgroup_size = HostSubgroup;
 	compute.thread_ids_num     = 1;
+	compute.dispatch_thread_dimensions = dispatch.thread_dimensions;
+	compute.dispatch_indirect_threads  = dispatch.indirect_threads;
 	Recompiler::CompileOptions options;
 	options.stage                 = ShaderType::Compute;
 	options.wave_size             = dispatch.wave_size;
@@ -489,16 +538,45 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	options.user_data             = dispatch.user_data;
 	options.input_info.compute    = &compute;
 	if (dispatch.profile != nullptr) options.profile = dispatch.profile;
-	const auto source             = Recompiler::PrepareShaderSource(dispatch.code, options);
-	auto       translated         = Recompiler::TranslateProgram(source.decoded, options);
+	auto        source  = Recompiler::PrepareShaderSource(dispatch.code, options);
+	const auto* decoded = &source.decoded;
+	if (!dispatch.function_code.empty()) {
+		Require(Recompiler::LinkShaderSource(source, dispatch.function_code), what + ": the callee code does not link");
+		decoded = &source.linked->decoded;
+	} else if (source.HasCalls()) {
+		const Recompiler::IR::SrtRuntime reader {.user_data = dispatch.user_data, .read_specialization_memory = ReadHostMemory};
+		decoded = &Recompiler::RefreshShaderSource(source, reader);
+	}
+	auto       translated         = Recompiler::TranslateProgram(*decoded, options);
 	if (stored_word) *stored_word = StoredWord(translated.program);
 	const bool lane_local         = translated.program.lane_local;
-	const auto plan               = Recompiler::IR::ExtractResourcePlan(translated.program);
-	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data};
+	auto       plan               = Recompiler::IR::ExtractResourcePlan(translated.program);
+	if (dispatch.scalar_reads_feed) {
+		for (const auto& memory: plan.memory_info) {
+			if (memory.kind == Recompiler::IR::ResourceKind::ScalarBuffer && memory.resource < plan.buffer_feeds_descriptors.size())
+				plan.buffer_feeds_descriptors[memory.resource] = 1u;
+		}
+		Require(std::ranges::count(plan.buffer_feeds_descriptors, 1u) == 1, what + ": one buffer feeds a descriptor");
+	}
+	for (uint32_t image = 0; image < plan.info.images.size(); ++image) {
+		if (Recompiler::IR::ComputeHeapImage(plan, image) || Recompiler::IR::ComputeBankImage(plan, image))
+			plan.stage = ShaderType::Pixel;
+	}
+	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data,
+	                                                .read_specialization_memory = dispatch.read_memory ? ReadHostMemory : nullptr,
+	                                                .runtime_compute_buffer_addresses = !dispatch.specialize_buffers};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
-	if (dispatch.fallback_from != nullptr) {
-		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from};
+	if (dispatch.fallback_from != nullptr && plan.stage == ShaderType::Pixel) {
+		Require(Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, specialization),
+		        what + ": the program's resources were not materialized");
+		if (dispatch.refused != nullptr) {
+			*dispatch.refused = snapshot.graphics_image_banks.empty();
+			if (*dispatch.refused) return false;
+		}
+	} else if (dispatch.fallback_from != nullptr) {
+		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from,
+		                                              .runtime_compute_buffer_addresses = !dispatch.specialize_buffers};
 		Recompiler::IR::ResourceSnapshot       first_snapshot;
 		Recompiler::IR::ResourceSnapshot       live;
 		Recompiler::IR::ResourceSpecialization natural;
@@ -537,10 +615,21 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		Require(snapshot.samplers.size() == 1 && snapshot.samplers.front().dwords[0] == *dispatch.sampler_word,
 		        what + ": sampler dword 0 did not match the saved value");
 	}
-	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
-	RequireValid(compiled.spirv, what);
-	const auto info = std::move(compiled.program).TakeCompiledInfo();
-	const auto subgroup32 = ComputeSubgroup32(gpu, dispatch.threads);
+	SharedModule local;
+	auto&        built = dispatch.shared != nullptr ? *dispatch.shared : local;
+	if (built.info) {
+		Require(specialization == built.specialization, what + ": the dispatch needs another module than the shared one");
+	} else {
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		RequireValid(compiled.spirv, what);
+		built.info           = std::move(compiled.program).TakeCompiledInfo();
+		built.spirv          = std::move(compiled.spirv);
+		built.specialization = specialization;
+		built.compiles++;
+	}
+	if (dispatch.spirv != nullptr) *dispatch.spirv = built.spirv;
+	const auto& info       = *built.info;
+	const auto  subgroup32 = ComputeSubgroup32(gpu, dispatch.threads);
 	if (dispatch.cube_array) Require(lane_local, what + ": the shader needs a host subgroup of 32");
 	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
 		std::printf("%s: %s: skipped, the program needs a 32-lane compute subgroup\n", Name, dispatch.name);
@@ -572,19 +661,26 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		written[index]    = resource.written;
 		std::memcpy(buffers[index].mapped, host, bytes);
 		shader_data[layout.MemorySizeDword() + index] = static_cast<uint32_t>(bytes);
-		if (index < layout.stride_count && Recompiler::IR::HasRuntimeStride(resource.packed_stride)) {
-			shader_data[layout.StrideDword() + index] = Recompiler::IR::RuntimeStrideData(descriptor);
-		}
 	}
 	for (uint32_t index = 0; index < buffer_count; index++) {
 		Require(static_cast<bool>(buffers[index].buffer), what + ": buffer descriptor " + std::to_string(index) + " has no resource");
 	}
 	Require(Recompiler::IR::WriteSnapshotWords(layout, info.info.buffers, snapshot, shader_data),
 	        what + ": the snapshot has no bank word for an image");
+	HostBuffer extent_buffer;
 	if (layout.dispatch_thread_dword != Recompiler::IR::PushData::NoStart) {
-		shader_data[layout.dispatch_thread_dword]      = dispatch.threads;
-		shader_data[layout.dispatch_thread_dword + 1u] = 1u;
-		shader_data[layout.dispatch_thread_dword + 2u] = 1u;
+		auto* words   = shader_data.data() + layout.dispatch_thread_dword;
+		extent_buffer = CreateHostBuffer(gpu, 16u, vk::BufferUsageFlagBits::eStorageBuffer |
+		                                               vk::BufferUsageFlagBits::eShaderDeviceAddress);
+		const std::array<uint32_t, 4> extent {dispatch.indirect_threads ? dispatch.extent : 0u, 1u, 1u, 0u};
+		std::memcpy(extent_buffer.mapped, extent.data(), sizeof(extent));
+		vk::BufferDeviceAddressInfo address_info;
+		address_info.buffer    = extent_buffer.buffer;
+		const uint64_t address = gpu.device.getBufferAddress(address_info);
+		const uint32_t direct[3] {dispatch.thread_dimensions ? dispatch.extent : 0u, dispatch.thread_dimensions ? 1u : 0u,
+		                          dispatch.thread_dimensions ? 1u : 0u};
+		if (dispatch.indirect_threads) Recompiler::IR::WriteDispatchExtentAddress(words, address);
+		else Recompiler::IR::WriteDispatchExtent(words, direct, address);
 	}
 	Recompiler::IR::PushData push;
 	if (layout.UsesPushData()) {
@@ -618,8 +714,9 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		        what + ": the image was not specialized as an 8-bit atomic");
 		ShaderTextureResource descriptor;
 		std::copy_n(snapshot.images.front().dwords.begin(), std::size(descriptor.fields), descriptor.fields);
-		storage  = CreateStorageTexture(gpu, descriptor.Width5() + 1u, descriptor.Height5() + 1u);
-		readback = CreateHostBuffer(gpu, uint64_t {storage->width} * storage->height, vk::BufferUsageFlagBits::eTransferDst);
+		storage  = CreateStorageTexture(gpu, descriptor.Width5() + 1u, descriptor.Height5() + 1u, vk::Format::eR32Uint);
+		readback = CreateHostBuffer(gpu, uint64_t {storage->width} * storage->height * sizeof(uint32_t),
+		                            vk::BufferUsageFlagBits::eTransferDst);
 	}
 	for (auto mask = layout.descriptor_mask; mask != 0; mask &= mask - 1u) {
 		const auto kind = static_cast<BindingKind>(std::countr_zero(mask));
@@ -681,8 +778,8 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	pipeline_layout_info.pPushConstantRanges    = &push_range;
 	const auto pipeline_layout = Checked(gpu.device.createPipelineLayout(pipeline_layout_info), "pipeline layout creation");
 	vk::ShaderModuleCreateInfo module_info;
-	module_info.codeSize = compiled.spirv.size() * sizeof(uint32_t);
-	module_info.pCode    = compiled.spirv.data();
+	module_info.codeSize = built.spirv.size() * sizeof(uint32_t);
+	module_info.pCode    = built.spirv.data();
 	const auto module    = Checked(gpu.device.createShaderModule(module_info), "module creation");
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup;
 	vk::ComputePipelineCreateInfo                         pipeline_info;
@@ -874,9 +971,10 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		gpu.device.destroyImage(made.image);
 		gpu.device.freeMemory(made.memory);
 	}
+	if (extent_buffer.buffer) DestroyHostBuffer(gpu, extent_buffer);
 	if (storage) {
-		const auto* bytes = static_cast<const uint8_t*>(readback.mapped);
-		dispatch.image_texels->assign(bytes, bytes + uint64_t {storage->width} * storage->height);
+		const auto* words = static_cast<const uint32_t*>(readback.mapped);
+		dispatch.image_texels->assign(words, words + uint64_t {storage->width} * storage->height);
 		DestroyHostBuffer(gpu, readback);
 		gpu.device.destroyImageView(storage->view);
 		gpu.device.destroyImage(storage->image);
@@ -993,6 +1091,43 @@ void SumOfAbsoluteDifferences(const Gpu& gpu) {
 			CheckResult(Test, Names[j], tid, in, g_output[tid * Results + j], expected[j]);
 		}
 	}
+}
+
+void DispatchModesShareOneModule(const Gpu& gpu) {
+	constexpr const char* Test = "dispatch modes";
+	struct Mode {
+		const char* name;
+		bool        dimensions;
+		bool        indirect;
+		uint32_t    extent;
+	};
+	constexpr std::array modes {Mode {"direct", false, false, Threads}, Mode {"thread dimensions", true, false, 37u},
+	                            Mode {"indirect thread dimensions", true, true, 21u}};
+	std::array<std::vector<uint32_t>, modes.size()> spirv;
+	FillInput(0x9e3779b97f4a7c15ull, SadEdges, true);
+	for (size_t index = 0; index < modes.size(); ++index) {
+		const auto& mode = modes[index];
+		g_output.fill(0xdeadbeefu);
+		Dispatch dispatch;
+		dispatch.name              = mode.name;
+		dispatch.code              = SadCode;
+		dispatch.threads           = Threads;
+		dispatch.user_data         = TwoBuffers(BufferDescriptor(g_input.data(), Threads * Inputs, 4u, StrideWord3),
+		                                        BufferDescriptor(g_output.data(), Threads * Results, 4u, StrideWord3));
+		dispatch.thread_dimensions = mode.dimensions;
+		dispatch.indirect_threads  = mode.indirect;
+		dispatch.extent            = mode.extent;
+		dispatch.spirv             = &spirv[index];
+		if (!Run(gpu, dispatch)) return;
+		for (uint32_t tid = 0; tid < Threads; ++tid) {
+			const auto*    in       = &g_input[tid * Inputs];
+			const uint32_t expected = tid < mode.extent ? Sad(in[0], in[1], 8u, false) + in[2] : 0xdeadbeefu;
+			CheckResult(Test, mode.name, tid, in, g_output[tid * Results], expected);
+		}
+	}
+	Check(spirv[0] == spirv[1] && spirv[0] == spirv[2], std::string(Test) + ": the three modes compile to different modules");
+	std::printf("%s: one module of %zu words ran %u, %u and %u threads\n", Test, spirv[0].size(), modes[0].extent,
+	            modes[1].extent, modes[2].extent);
 }
 
 constexpr uint32_t LerpLiteral = 0x01fe01feu;
@@ -1511,6 +1646,99 @@ void CubeArrayCoordinates(const Gpu& gpu) {
 	std::printf("cube array coordinates: %zu cases checked\n", Cases.size());
 }
 
+alignas(256) constexpr std::array<uint32_t, 63> DivergentWaterfallCode {
+    0x36020087u, 0x360e008fu, 0x4a0e0e81u, 0x7e100280u, 0x7e120280u, 0x340c0083u, 0x341c0082u, 0x7e200300u,
+    0x4a22008bu, 0x4a240096u, 0x4a2600a1u, 0x4a2800acu, 0x4a2a00b7u, 0x4a2c00ffu, 0x00000042u, 0x4a2e00ffu,
+    0x0000004du, 0xbe8e0380u, 0xbe88037eu, 0x4a041300u, 0x36040481u, 0x7d8a0480u, 0xbe893c6au, 0xbf88000eu,
+    0x16180085u, 0x4a18130cu, 0x36181887u, 0xbe8f037eu, 0x7d8a1880u, 0x877e6a7eu, 0xbf880006u, 0xe0301000u,
+    0x80000d0eu, 0xbf8c3f70u, 0x4a101b08u, 0x4e181881u, 0xbf82fff7u, 0xbefe030fu, 0x887e097eu, 0x4a141301u,
+    0x36141487u, 0xbe8d037eu, 0x7e16050au, 0xbefc030bu, 0x7d84140bu, 0xbe8c3c6au, 0x7e1e8710u, 0x4a101f08u,
+    0x800e810eu, 0x897e0c7eu, 0xbf89fff7u, 0xbefe030du, 0x4a121281u, 0x7d820f09u, 0x877e6a7eu, 0xbf89ffdbu,
+    0xbefe0308u, 0x7e16020eu, 0xe0701000u, 0x80010806u, 0xe0701004u, 0x80010b06u, 0xbf810000u,
+};
+
+bool ModuleDeclares(const std::vector<uint32_t>& spirv, uint32_t opcode, uint32_t operand_index, uint32_t operand) {
+	for (size_t at = 5; at < spirv.size();) {
+		const auto count = spirv[at] >> spv::WordCountShift;
+		if (count == 0u) break;
+		if ((spirv[at] & spv::OpCodeMask) == opcode && operand_index < count && spirv[at + operand_index] == operand) return true;
+		at += count;
+	}
+	return false;
+}
+
+void DivergentWaterfall(const Gpu& gpu) {
+	constexpr uint32_t Waves = 32u;
+	constexpr uint32_t Lanes = Waves * HostSubgroup;
+	alignas(256) std::array<uint32_t, Lanes> input;
+	for (uint32_t lane = 0; lane < Lanes; ++lane) input[lane] = lane * 3u + 1u;
+	std::array<uint32_t, Lanes> sums {};
+	std::array<uint32_t, Waves> rounds {};
+	for (uint32_t lane = 0; lane < Lanes; ++lane) {
+		for (uint32_t i = 0; i <= (lane & 15u); ++i) {
+			sums[lane] += (((lane & 7u) + i) & 7u) * 11u + lane;
+			if (((lane + i) & 1u) != 0u) sums[lane] += input[lane] * ((lane * 5u + i) & 7u);
+		}
+	}
+	for (uint32_t wave = 0; wave < Waves; ++wave) {
+		for (uint32_t i = 0; i < 16u; ++i) {
+			uint32_t keys = 0;
+			for (uint32_t lane = wave * HostSubgroup; lane < (wave + 1u) * HostSubgroup; ++lane) {
+				if ((lane & 15u) >= i) keys |= 1u << (((lane & 7u) + i) & 7u);
+			}
+			rounds[wave] += static_cast<uint32_t>(std::popcount(keys));
+		}
+	}
+	struct Variant {
+		const char* name;
+		bool        single_op;
+		bool        reconverge;
+	};
+	constexpr std::array Variants {Variant {"two subgroup operations", false, false},
+	                               Variant {"two subgroup operations, maximal reconvergence", false, true},
+	                               Variant {"one subgroup operation", true, false},
+	                               Variant {"one subgroup operation, maximal reconvergence", true, true}};
+	alignas(256) std::array<uint32_t, 2 * Lanes> output;
+	uint32_t checked = 0;
+	for (const auto& variant: Variants) {
+		if ((variant.single_op && !gpu.subgroup_extended_types) || (variant.reconverge && !gpu.maximal_reconvergence)) {
+			std::printf("divergent waterfall: %s: skipped, the device lacks the feature\n", variant.name);
+			continue;
+		}
+		Recompiler::Spirv::Profile profile;
+		profile.subgroup_extended_types = variant.single_op;
+		profile.maximal_reconvergence   = variant.reconverge;
+		std::vector<uint32_t> spirv;
+		Dispatch dispatch;
+		dispatch.name      = variant.name;
+		dispatch.code      = DivergentWaterfallCode;
+		dispatch.threads   = Lanes;
+		dispatch.wave_size = HostSubgroup;
+		dispatch.profile   = &profile;
+		dispatch.spirv     = &spirv;
+		dispatch.user_data = TwoBuffers(BufferDescriptor(input.data(), sizeof(input), 0, 0x30014000u | 0xfacu),
+		                                BufferDescriptor(output.data(), sizeof(output), 0, 0x30014000u | 0xfacu));
+		output.fill(0xdeadbeefu);
+		Require(Run(gpu, dispatch), std::string(variant.name) + ": dispatch did not run");
+		Check(ModuleDeclares(spirv, spv::OpExecutionMode, 2, spv::ExecutionModeMaximallyReconvergesKHR) == variant.reconverge,
+		      std::string(variant.name) + ": maximal reconvergence declared " + (variant.reconverge ? "nowhere" : "anyway"));
+		Check(ModuleDeclares(spirv, spv::OpGroupNonUniformBitwiseOr, 4, spv::GroupOperationReduce) != variant.single_op,
+		      std::string(variant.name) + ": the first lane is not read by the expected subgroup operations");
+		Check(ModuleDeclares(spirv, spv::OpGroupNonUniformUMin, 4, spv::GroupOperationReduce) == variant.single_op,
+		      std::string(variant.name) + ": the first lane is not read by one 64-bit minimum");
+		for (uint32_t lane = 0; lane < Lanes; ++lane) {
+			Check(output[2 * lane] == sums[lane], std::string(variant.name) + ": lane " + std::to_string(lane) + " summed " +
+			                                          std::to_string(output[2 * lane]) + " instead of " + std::to_string(sums[lane]));
+			Check(output[2 * lane + 1] == rounds[lane / HostSubgroup],
+			      std::string(variant.name) + ": lane " + std::to_string(lane) + " saw " + std::to_string(output[2 * lane + 1]) +
+			          " waterfall rounds instead of " + std::to_string(rounds[lane / HostSubgroup]));
+		}
+		checked++;
+		std::printf("divergent waterfall: %s: %u lanes checked\n", variant.name, Lanes);
+	}
+	std::printf("divergent waterfall: %u variants, all lane outputs checked\n", checked);
+}
+
 void CorrelatedPhiExecution(const Gpu& gpu) {
 	constexpr uint32_t Saved = 17u;
 	constexpr size_t BypassValueWord = 8;
@@ -1573,7 +1801,7 @@ alignas(256) constexpr std::array<uint32_t, 8> NarrowAtomicCode {
 void NarrowImageAtomic(const Gpu& gpu) {
 	for (const uint32_t wave: {32u, 64u}) {
 		const std::string    test = "8-bit image atomic or, wave" + std::to_string(wave);
-		std::vector<uint8_t> texels;
+		std::vector<uint32_t> texels;
 		Dispatch             dispatch;
 		dispatch.name      = test.c_str();
 		dispatch.code      = NarrowAtomicCode;
@@ -1592,6 +1820,89 @@ void NarrowImageAtomic(const Gpu& gpu) {
 			complete += texels[x] == 0xffu;
 		}
 		std::printf("%s: %u/%zu texels hold the or of their 8 lanes\n", test.c_str(), complete, texels.size());
+	}
+}
+
+alignas(256) constexpr std::array<uint32_t, 7> NarrowAtomicAddCode {
+    0x2c020083u, 0x7e040280u, 0x36060087u, 0x34060685u, 0xf0440108u, 0x00000301u, 0xbf810000u};
+alignas(256) constexpr std::array<uint32_t, 7> NarrowAtomicSMinCode {
+    0x2c020083u, 0x7e040280u, 0x36060087u, 0x34060685u, 0xf0500108u, 0x00000301u, 0xbf810000u};
+alignas(256) constexpr std::array<uint32_t, 7> NarrowAtomicSMaxCode {
+    0x2c020083u, 0x7e040280u, 0x36060087u, 0x34060685u, 0xf0580108u, 0x00000301u, 0xbf810000u};
+alignas(256) constexpr std::array<uint32_t, 9> NarrowAtomicUMaxCode {
+    0x2c020083u, 0x7e040280u, 0x36060087u, 0x34060685u, 0x380606ffu, 0x00000100u, 0xf05c0108u, 0x00000301u, 0xbf810000u};
+
+struct NarrowAtomicOp {
+	const char*               name;
+	std::span<const uint32_t> code;
+	uint32_t                  expected;
+};
+
+void NarrowImageAtomicOps(const Gpu& gpu) {
+	const std::array<NarrowAtomicOp, 4> ops {{{"add", NarrowAtomicAddCode, 0x80u},
+	                                          {"smin", NarrowAtomicSMinCode, 0x80u},
+	                                          {"smax", NarrowAtomicSMaxCode, 0x60u},
+	                                          {"umax", NarrowAtomicUMaxCode, 0xe0u}}};
+	for (const auto& op: ops) {
+		for (const uint32_t wave: {32u, 64u}) {
+			const std::string     test = std::string("8-bit image atomic ") + op.name + ", wave" + std::to_string(wave);
+			std::vector<uint32_t> texels;
+			Dispatch              dispatch;
+			dispatch.name      = test.c_str();
+			dispatch.code      = op.code;
+			dispatch.threads   = Threads;
+			dispatch.wave_size = wave;
+			const std::array<uint32_t, 8> descriptor {0x1000u, (5u << 20u) | (3u << 30u), 1u, 0xfacu | (9u << 28u),
+			                                          0u,      0u,                         0u, 0u};
+			std::ranges::copy(descriptor, dispatch.user_data.begin());
+			dispatch.image_texels = &texels;
+			if (!Run(gpu, dispatch)) continue;
+			Check(texels.size() == Threads / 8u, test + ": " + std::to_string(texels.size()) + " texels read back");
+			uint32_t exact = 0;
+			for (uint32_t x = 0; x < texels.size(); x++) {
+				Check(texels[x] == op.expected, test + ": texel " + std::to_string(x) + " holds " + Hex(texels[x]) +
+				                                    ", not the 8-bit result " + Hex(op.expected));
+				exact += texels[x] == op.expected;
+			}
+			std::printf("%s: %u/%zu texels hold the 8-bit result\n", test.c_str(), exact, texels.size());
+		}
+	}
+}
+
+alignas(256) constexpr std::array<uint32_t, 9> NarrowAtomicSharedCode {
+    0x36020087u, 0x7e040280u, 0x2c060083u, 0x36060687u, 0xd51a0003u, 0x00010303u, 0xf0640108u, 0x00000301u, 0xbf810000u};
+
+void NarrowImageAtomicAcrossSubgroups(const Gpu& gpu) {
+	constexpr uint32_t Lanes  = 1024u;
+	constexpr uint32_t Rounds = 16u;
+	for (const uint32_t wave: {32u, 64u}) {
+		const std::string test = "8-bit image atomic or across subgroups, wave" + std::to_string(wave);
+		uint32_t          complete_rounds = 0;
+		uint32_t          ran             = 0;
+		for (uint32_t round = 0; round < Rounds; round++) {
+			std::vector<uint32_t> texels;
+			Dispatch             dispatch;
+			dispatch.name      = test.c_str();
+			dispatch.code      = NarrowAtomicSharedCode;
+			dispatch.threads   = Lanes;
+			dispatch.wave_size = wave;
+			const std::array<uint32_t, 8> descriptor {0x1000u, (5u << 20u) | (3u << 30u), 1u, 0xfacu | (9u << 28u),
+			                                          0u,      0u,                         0u, 0u};
+			std::ranges::copy(descriptor, dispatch.user_data.begin());
+			dispatch.image_texels = &texels;
+			if (!Run(gpu, dispatch)) break;
+			ran++;
+			bool complete = texels.size() == 8u;
+			for (uint32_t x = 0; x < texels.size(); x++) complete &= texels[x] == 0xffu;
+			complete_rounds += complete ? 1u : 0u;
+			if (!complete) {
+				std::string held;
+				for (const auto texel: texels) held += " " + Hex(texel);
+				Check(false, test + ": round " + std::to_string(round) + " lost bits:" + held);
+			}
+		}
+		std::printf("%s: %u/%u rounds kept every bit of %u lanes in 8 texels\n", test.c_str(), complete_rounds, ran,
+		            Lanes);
 	}
 }
 
@@ -1673,6 +1984,81 @@ void FloatMinMaxLowering(const Gpu& gpu) {
 	constexpr std::array<const char*, 3> Levels {"compare and select", "NMin/NMax with a NaN-pair select", "NMin/NMax"};
 	std::printf("%s: translated NMin/NMax %s the guest results; the probe rule picks %s\n", Test,
 	            *exact ? "give" : "do not give", Levels[static_cast<size_t>(level)]);
+}
+
+alignas(256) constexpr std::array<uint32_t, 13> CallerCode {
+    0x7e020300u, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0xbe8e030au, 0xbe8f030bu, 0xbe8e210eu,
+    0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0xe0702000u, 0x80010100u, 0xbf810000u};
+alignas(16) constexpr std::array<uint32_t, 3> AddFiveLeaf {0x4a020285u, 0xbefd210eu, 0xbf9f0000u};
+alignas(16) constexpr std::array<uint32_t, 4> DoubleAddSevenLeaf {0x4a020301u, 0x4a020287u, 0xbe80200eu, 0xbf9f0000u};
+alignas(16) constexpr std::array<uint32_t, 2> AddNineLeaf {0x4a020289u, 0xbe80200eu};
+alignas(16) constexpr std::array<uint32_t, 2> OtherReturnLeaf {0x4a020289u, 0xbe802006u};
+alignas(16) constexpr std::array<uint32_t, 2> EndingProgram {0x4a020282u, 0xbf810000u};
+
+void CallProgramLinkedOffline(const Gpu& gpu) {
+	const std::string test = "call program";
+	auto user = TwoBuffers(BufferDescriptor(g_input.data(), Threads * Inputs, 4u, StrideWord3),
+	                       BufferDescriptor(g_output.data(), Threads * Results, 4u, StrideWord3));
+	const auto target = [&](uint32_t at, const uint32_t* code) {
+		const auto address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(code));
+		user[at]           = static_cast<uint32_t>(address);
+		user[at + 1u]      = static_cast<uint32_t>(address >> 32u);
+	};
+	target(8u, AddFiveLeaf.data());
+	target(10u, DoubleAddSevenLeaf.data());
+	ShaderComputeInputInfo compute;
+	compute.threads_num[0]     = Threads;
+	compute.threads_num[1]     = 1u;
+	compute.threads_num[2]     = 1u;
+	compute.wave_size          = WaveSize;
+	compute.host_subgroup_size = HostSubgroup;
+	compute.thread_ids_num     = 1;
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = WaveSize;
+	options.shader_hash        = 0x5ad0u;
+	options.dump_ir            = false;
+	options.user_data          = user;
+	options.input_info.compute = &compute;
+	auto source = Recompiler::PrepareShaderSource(CallerCode, options);
+	Require(source.calls.size() == 3u && !source.expand_calls, test + ": the caller has three user data call sites");
+	Check(Recompiler::LeafFunctionWords(AddFiveLeaf) == 2u && Recompiler::LeafFunctionWords(EndingProgram) == 0u,
+	      test + ": a leaf ends at its return and a program that ends is no leaf");
+	const std::array<std::span<const uint32_t>, 5> pool {AddFiveLeaf, DoubleAddSevenLeaf, AddNineLeaf, OtherReturnLeaf,
+	                                                     EndingProgram};
+	std::vector<std::vector<uint32_t>> codes;
+	Check(!Recompiler::CallFunctionCodes(source, pool, 8u, codes), test + ": more combinations than the limit are refused");
+	Require(Recompiler::CallFunctionCodes(source, pool, 256u, codes), test + ": the callee combinations fit the limit");
+	Check(codes.size() == 9u, test + ": two targets with three fitting leaves give 9 callee codes, not " +
+	                              std::to_string(codes.size()));
+	for (const auto& code: codes) {
+		const auto first = Recompiler::LeafFunctionWords(code);
+		Check(first != 0u && 2u * first < code.size() &&
+		          std::equal(code.begin(), code.begin() + first, code.end() - first),
+		      test + ": the first and third calls share their target and their leaf");
+	}
+	const Recompiler::IR::SrtRuntime reader {.user_data = user, .read_specialization_memory = ReadHostMemory};
+	(void)Recompiler::RefreshShaderSource(source, reader);
+	const std::vector<uint32_t> observed(source.linked->code.begin() + static_cast<std::ptrdiff_t>(source.code.size()),
+	                                     source.linked->code.end());
+	Check(std::ranges::count(codes, observed) == 1, test + ": the callees read at run time are one of the offline codes");
+	std::array<std::vector<uint32_t>, 2> spirv;
+	for (const bool offline: {true, false}) {
+		g_output.fill(0xdeadbeefu);
+		Dispatch dispatch;
+		dispatch.name          = offline ? "call program linked offline" : "call program linked from memory";
+		dispatch.code          = CallerCode;
+		dispatch.threads       = Threads;
+		dispatch.user_data     = user;
+		dispatch.spirv         = &spirv[offline ? 0u : 1u];
+		dispatch.function_code = offline ? std::span<const uint32_t>(observed) : std::span<const uint32_t> {};
+		if (!Run(gpu, dispatch)) return;
+		for (uint32_t tid = 0; tid < Threads; ++tid) {
+			Check(g_output[tid] == 2u * tid + 22u, std::string(dispatch.name) + ": thread " + std::to_string(tid) + " is " +
+			                                           Hex(g_output[tid]) + ", expected " + Hex(2u * tid + 22u));
+		}
+	}
+	Check(spirv[0] == spirv[1], test + ": the module linked offline differs from the one linked from memory");
 }
 
 namespace PortedOpcodeCases {
@@ -2127,6 +2513,7 @@ bool HalfIsNan(uint32_t half) {
 
 uint32_t ExpectedStoredComponent(const Recompiler::Format::BufferFormatInfo& info, uint32_t data, uint32_t data_bits) {
 	using T          = Recompiler::Format::ComponentType;
+	if (data_bits == 16u && info.type == T::Float && info.component_bits[0] == 16u) return data & 0xffffu;
 	if (data_bits == 16u) {
 		if (info.type == T::Uint) data &= 0xffffu;
 		else if (info.type == T::Sint) data = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(data & 0xffffu)));
@@ -2201,7 +2588,7 @@ void RuntimeFormatStores(const Gpu& gpu) {
 	                              F::k32SInt,   F::k16Float,   F::k32Float,  F::k8UNorm,    F::k16UNorm,
 	                              F::k8SNorm,   F::k16SNorm,   F::k8UScaled, F::k16UScaled, F::k8SScaled,
 	                              F::k16SScaled, F::k16_16Float, F::k8_8_8_8UNorm, F::k32_32UInt, F::k8_8SNorm,
-	                              F::k16_16_16_16SInt, F::k8_8_8_8UScaled};
+	                              F::k16_16_16_16SInt, F::k8_8_8_8UScaled, F::k11_11_10UInt, F::k10_10_10_2UInt};
 	constexpr std::array<std::array<uint32_t, 7>, 4> codes16 {{
 	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe2101000u, 0x80010201u, 0xbf810000u},
 	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe2141000u, 0x80010201u, 0xbf810000u},
@@ -2233,7 +2620,7 @@ void RuntimeFormatStores(const Gpu& gpu) {
 			const auto name = std::string("runtime format store ") + std::to_string(static_cast<uint32_t>(format)) + " with " +
 			                  std::to_string(components) + " component(s)" + (data_bits == 16u ? " of 16 bits" : "");
 			expected.fill(0xa5u);
-			const auto bytes = info.component_bits[0] / 8u;
+			const auto bytes = info.packed_bitfield ? 4u : info.component_bits[0] / 8u;
 			const auto data_of = [&](uint32_t tid, uint32_t component) {
 				if (component >= components) return std::pair<uint32_t, bool> {0u, false};
 				if (data_bits == 32u) {
@@ -2245,10 +2632,20 @@ void RuntimeFormatStores(const Gpu& gpu) {
 				return std::pair<uint32_t, bool> {half, HalfIsNan(half)};
 			};
 			for (uint32_t tid = 0; tid < Threads; ++tid) {
+				uint32_t packed = 0;
 				for (uint32_t component = 0; component < info.component_count; ++component) {
-					const auto stored = ExpectedStoredComponent(info, data_of(tid, component).first, data_bits);
-					for (uint32_t byte = 0; byte < bytes; ++byte)
-						expected[tid * Lane + component * bytes + byte] = static_cast<uint8_t>(stored >> (byte * 8u));
+					auto component_info = info;
+					component_info.component_bits[0] = info.component_bits[component];
+					const auto stored = ExpectedStoredComponent(component_info, data_of(tid, component).first, data_bits);
+					if (info.packed_bitfield) {
+						packed |= stored << info.component_bit_offset[component];
+					} else {
+						for (uint32_t byte = 0; byte < bytes; ++byte)
+							expected[tid * Lane + component * bytes + byte] = static_cast<uint8_t>(stored >> (byte * 8u));
+					}
+				}
+				if (info.packed_bitfield) {
+					std::memcpy(expected.data() + tid * Lane, &packed, sizeof(packed));
 				}
 			}
 			bool runtime_format = false;
@@ -2259,19 +2656,21 @@ void RuntimeFormatStores(const Gpu& gpu) {
 				dispatch.name           = name.c_str();
 				dispatch.code           = data_bits == 16u ? codes16[components - 1u] : codes[components - 1u];
 				dispatch.threads        = Threads;
-				dispatch.fallback       = fallback;
+				dispatch.specialize_buffers = !fallback;
 				dispatch.runtime_format = fallback ? &runtime_format : nullptr;
 				dispatch.user_data =
 				    TwoBuffers(BufferDescriptor(input.data(), Threads * 16u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)),
 				               BufferDescriptor(output.data(), Threads * Lane, 0u, word3));
 				Require(Run(gpu, dispatch), name + ": the dispatch did not run");
 			}
-			Check(runtime_format, name + ": the fallback reads the stored format at run time");
+			Check(runtime_format, name + ": the store reads the format at run time");
 			uint32_t mismatches = 0;
 			for (uint32_t byte = 0; byte < expected.size() && mismatches < 4u; ++byte) {
 				const auto tid       = byte / Lane;
 				const auto component = (byte % Lane) / std::max(bytes, 1u);
-				const bool nan_float = info.type == Recompiler::Format::ComponentType::Float &&
+				const bool raw_half  = data_bits == 16u && component < info.component_count &&
+				                      info.component_bits[component] == 16u;
+				const bool nan_float = info.type == Recompiler::Format::ComponentType::Float && !raw_half &&
 				                       component < info.component_count && data_of(tid, component).second;
 				const bool same_paths     = natural_output[byte] == fallback_output[byte];
 				const bool expected_value = nan_float || natural_output[byte] == expected[byte];
@@ -2318,16 +2717,14 @@ void RuntimeFormatLoads16(const Gpu& gpu) {
 				dispatch.name         = name.c_str();
 				dispatch.code         = code;
 				dispatch.threads      = Threads;
-				dispatch.fallback     = fallback;
+				dispatch.specialize_buffers = !fallback;
 				dispatch.runtime_read = fallback ? &runtime_read : nullptr;
 				dispatch.user_data    = TwoBuffers(BufferDescriptor(input.data(), Threads * 16u, 0u, word3),
 				                                   BufferDescriptor(output.data(), Threads * 16u, 0u,
 				                                                    0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)));
 				Require(Run(gpu, dispatch), name + ": the dispatch did not run");
 			}
-			const auto info   = Recompiler::Format::GetFormatInfo(format);
-			const bool narrow = info.component_bits[0] < 32u;
-			Check(runtime_read || narrow, name + ": the fallback reads the buffer format at run time");
+			Check(runtime_read, name + ": the load reads the format at run time");
 			uint32_t mismatches = 0;
 			for (uint32_t word = 0; word < natural_output.size() && mismatches < 4u; ++word) {
 				if (natural_output[word] == fallback_output[word]) continue;
@@ -2337,6 +2734,163 @@ void RuntimeFormatLoads16(const Gpu& gpu) {
 			}
 		}
 	}
+}
+
+void RuntimeSwizzledAddressing(const Gpu& gpu) {
+	using F = Prospero::BufferFormat;
+	constexpr std::array<uint32_t, 10> raw_load {0x34040082u, 0x3604048cu, 0x7e020300u, 0xe0303004u, 0x80000301u,
+	                                             0x34080082u, 0xbf8c3f70u, 0xe0701000u, 0x80010304u, 0xbf810000u};
+	constexpr std::array<uint32_t, 10> format_load {0x34040082u, 0x3604048cu, 0x7e020300u, 0xe0043004u, 0x80000301u,
+	                                                0x340a0083u, 0xbf8c3f70u, 0xe0741000u, 0x80010305u, 0xbf810000u};
+	constexpr std::array<uint32_t, 10> format_store {0x34040082u, 0x3604048cu, 0x7e020300u, 0x340a0083u, 0xe0341000u,
+	                                                 0x80000305u, 0xbf8c3f70u, 0xe0143004u, 0x80010301u, 0xbf810000u};
+	struct Shape {
+		uint32_t stride;
+		bool     swizzle;
+		uint32_t index_stride;
+		bool     add_tid;
+		uint32_t oob;
+		uint32_t records;
+	};
+	constexpr std::array shapes {
+	    Shape {16u, false, 0u, false, 0u, 4096u}, Shape {16u, true, 0u, false, 0u, 4096u},
+	    Shape {16u, true, 1u, false, 0u, 4096u},  Shape {16u, true, 2u, false, 0u, 4096u},
+	    Shape {16u, true, 3u, false, 0u, 4096u},  Shape {12u, true, 1u, false, 3u, 4096u},
+	    Shape {16u, true, 2u, true, 0u, 4096u},   Shape {16u, false, 0u, true, 1u, 4096u},
+	    Shape {16u, true, 1u, false, 0u, 40u},    Shape {8u, false, 0u, false, 0u, 40u},
+	    Shape {20u, true, 3u, true, 3u, 100u},    Shape {4u, true, 2u, false, 1u, 4096u},
+	};
+	alignas(256) static std::array<uint32_t, 32768> memory {};
+	alignas(256) static std::array<uint32_t, 32768> natural_output {};
+	alignas(256) static std::array<uint32_t, 32768> runtime_output {};
+	const auto sharp = [](const void* data, const Shape& shape, F format) {
+		auto words = BufferDescriptor(data, shape.records, shape.stride,
+		                              0xfacu | (static_cast<uint32_t>(format) << 12u) | (shape.index_stride << 21u) |
+		                                  (shape.add_tid ? 1u << 23u : 0u) | (1u << 24u) | (shape.oob << 28u));
+		if (shape.swizzle) words[1] |= 1u << 31u;
+		return words;
+	};
+	const auto linear = [](const void* data) {
+		return BufferDescriptor(data, static_cast<uint32_t>(memory.size() * 4u), 0u,
+		                        0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u));
+	};
+	for (uint32_t kind = 0; kind < 3u; ++kind) {
+		for (uint32_t index = 0; index < shapes.size(); ++index) {
+			const auto& shape = shapes[index];
+			const auto  name  = std::string(kind == 0u ? "run-time swizzled raw load" : kind == 1u ? "run-time swizzled format load"
+			                                                                                       : "run-time swizzled format store") +
+			                  " shape " + std::to_string(index);
+			for (const bool runtime: {false, true}) {
+				for (uint32_t word = 0; word < memory.size(); ++word) memory[word] = word * 0x9e3779b1u ^ (word << 7u);
+				auto& output = runtime ? runtime_output : natural_output;
+				output.fill(0xdeadbeefu);
+				Dispatch dispatch;
+				dispatch.name               = name.c_str();
+				dispatch.code               = kind == 0u ? std::span<const uint32_t>(raw_load)
+				                              : kind == 1u ? std::span<const uint32_t>(format_load)
+				                                           : std::span<const uint32_t>(format_store);
+				dispatch.threads            = Threads;
+				dispatch.specialize_buffers = !runtime;
+				const auto format = kind == 0u ? F::k32UInt : F::k16_16UNorm;
+				dispatch.user_data = kind == 2u ? TwoBuffers(linear(memory.data()), sharp(output.data(), shape, format))
+				                                : TwoBuffers(sharp(memory.data(), shape, format), linear(output.data()));
+				Require(Run(gpu, dispatch), name + ": the dispatch did not run");
+			}
+			uint32_t mismatches = 0;
+			for (uint32_t word = 0; word < natural_output.size() && mismatches < 4u; ++word) {
+				if (natural_output[word] == runtime_output[word]) continue;
+				++mismatches;
+				Check(false, name + ": word " + std::to_string(word) + " specialized " + Hex(natural_output[word]) +
+				                 " run-time " + Hex(runtime_output[word]));
+			}
+		}
+	}
+}
+
+void RuntimeFeedingStrides(const Gpu& gpu) {
+	constexpr std::array<uint32_t, 12> code {0xf4280400u, 0xfa000000u, 0x34080083u, 0xbf8cc07fu, 0xe0302010u, 0x80000100u,
+	                                         0xe0302000u, 0x80040200u, 0xbf8c3f70u, 0xe0741000u, 0x80010104u, 0xbf810000u};
+	struct Shape {
+		uint32_t stride;
+		bool     swizzle;
+		uint32_t index_stride;
+		bool     add_tid;
+		uint32_t oob;
+		uint32_t records;
+	};
+	constexpr std::array table {
+	    Shape {20u, false, 0u, false, 0u, 40u},  Shape {24u, false, 0u, false, 0u, 50u},
+	    Shape {0u, false, 0u, false, 0u, 4096u}, Shape {0u, false, 0u, false, 3u, 64u},
+	    Shape {32u, true, 1u, false, 0u, 64u},   Shape {16u, false, 0u, true, 1u, 4096u},
+	    Shape {28u, false, 0u, false, 3u, 30u},  Shape {12u, true, 3u, true, 3u, 100u},
+	};
+	constexpr std::array<std::array<uint32_t, 3>, 3> elements {{{4u, 0u, 64u}, {8u, 0u, 30u}, {12u, 0u, 64u}}};
+	alignas(256) static std::array<uint32_t, 32768> feeding {};
+	alignas(256) static std::array<uint32_t, 4096>  element_words {};
+	alignas(256) static std::array<uint32_t, Threads * 2u> natural_output {};
+	alignas(256) static std::array<uint32_t, Threads * 2u> runtime_output {};
+	const auto word3 = [](uint32_t oob, uint32_t index_stride, bool add_tid) {
+		return 0xfacu | (20u << 12u) | (index_stride << 21u) | (add_tid ? 1u << 23u : 0u) | (1u << 24u) | (oob << 28u);
+	};
+	for (uint32_t word = 0; word < element_words.size(); ++word) element_words[word] = 0x51ed0000u ^ (word * 0x2545f491u);
+	SharedModule shared;
+	for (uint32_t index = 0; index < table.size(); ++index) {
+		const auto& shape   = table[index];
+		const auto& element = elements[index % elements.size()];
+		const auto  name    = "run-time strides of a buffer that feeds a descriptor, shape " + std::to_string(index);
+		for (uint32_t word = 0; word < feeding.size(); ++word) feeding[word] = word * 0x9e3779b1u ^ (word << 9u) ^ index;
+		const auto child = BufferDescriptor(element_words.data(), element[2], element[0], word3(element[1], 0u, false));
+		std::ranges::copy(child, feeding.begin());
+		auto root =
+		    BufferDescriptor(feeding.data(), shape.records, shape.stride, word3(shape.oob, shape.index_stride, shape.add_tid));
+		if (shape.swizzle) root[1] |= 1u << 31u;
+		std::array<uint32_t, UserDataDwords> user {};
+		std::ranges::copy(root, user.begin());
+		for (auto* output: {&natural_output, &runtime_output}) {
+			output->fill(0xdeadbeefu);
+			const bool runtime = output == &runtime_output;
+			std::ranges::copy(BufferDescriptor(output->data(), static_cast<uint32_t>(output->size() * 4u), 0u, word3(3u, 0u, false)),
+			                  user.begin() + 4);
+			Dispatch dispatch;
+			dispatch.name               = name.c_str();
+			dispatch.code               = code;
+			dispatch.threads            = Threads;
+			dispatch.user_data          = user;
+			dispatch.read_memory        = true;
+			dispatch.scalar_reads_feed  = true;
+			dispatch.specialize_buffers = !runtime;
+			dispatch.shared             = runtime ? &shared : nullptr;
+			Require(Run(gpu, dispatch), name + ": the dispatch did not run");
+		}
+		uint32_t mismatches = 0;
+		for (uint32_t word = 0; word < natural_output.size() && mismatches < 4u; ++word) {
+			if (natural_output[word] == runtime_output[word]) continue;
+			++mismatches;
+			Check(false, name + ": word " + std::to_string(word) + " specialized " + Hex(natural_output[word]) + " run-time " +
+			                 Hex(runtime_output[word]));
+		}
+		for (uint32_t tid = 0; tid < Threads; ++tid) {
+			const auto* lane = &runtime_output[tid * 2u];
+			const bool linear = !shape.swizzle && !shape.add_tid && shape.oob == 0u && shape.stride >= 20u;
+			if (linear) {
+				const auto expected = tid < shape.records ? feeding[(tid * shape.stride + 16u) / 4u] : 0u;
+				Check(lane[0] == expected, name + ": thread " + std::to_string(tid) + " read " + Hex(lane[0]) +
+				                               " from the feeding buffer, expected " + Hex(expected));
+			}
+			const auto element_word = tid < element[2] ? element_words[tid * element[0] / 4u] : 0u;
+			Check(lane[1] == element_word, name + ": thread " + std::to_string(tid) + " read " + Hex(lane[1]) +
+			                                   " through the fed descriptor, expected " + Hex(element_word));
+		}
+	}
+	Check(!shared.specialization.buffers.empty() &&
+	          std::ranges::all_of(shared.specialization.buffers,
+	                              [](const auto& buffer) {
+		                              return (buffer.packed_stride & Recompiler::IR::RuntimeBufferAddressing) != 0u;
+	                              }),
+	      "run-time strides of a buffer that feeds a descriptor: a buffer of the shared module keeps its stride in the key");
+	Check(shared.compiles == 1u, "run-time strides of a buffer that feeds a descriptor: " + std::to_string(shared.compiles) +
+	                                 " modules for " + std::to_string(table.size()) + " shapes");
+	std::printf("%s: one module served %zu buffer shapes that feed a descriptor\n", Name, table.size());
 }
 
 void DirectImageBanks(const Gpu& gpu) {
@@ -2403,8 +2957,8 @@ void DirectImageBanks(const Gpu& gpu) {
 		fallback.fallback_from = &first;
 		fallback.bank          = &bank;
 		Require(Run(gpu, fallback), name + ": the fallback variant did not run");
-		Check(bank == (entry.arm | entry.bits), name + ": the dispatch takes bank word " + Hex(entry.arm | entry.bits) +
-		                                            ", not " + Hex(bank));
+		const auto word = entry.arm | entry.bits | (Recompiler::IR::ShaderImageIdentitySwizzle << Recompiler::IR::ImageBankSwizzleShift);
+		Check(bank == word, name + ": the dispatch takes bank word " + Hex(word) + ", not " + Hex(bank));
 		Check(natural_output == fallback_output && natural_output[0] != 0xdeadbeefu,
 		      name + ": natural " + Hex(natural_output[0]) + " " + Hex(natural_output[3]) + " fallback " +
 		          Hex(fallback_output[0]) + " " + Hex(fallback_output[3]));
@@ -2497,7 +3051,8 @@ void DirectImageBanks(const Gpu& gpu) {
 			fallback.bank           = &bank;
 			fallback.storage_texels = &fallback_texels;
 			Require(Run(gpu, fallback), name + ": the fallback variant did not run");
-			Check(bank == arm, name + ": the dispatch takes arm " + std::to_string(arm) + ", not " + std::to_string(bank));
+			const auto word = arm | (Recompiler::IR::ShaderImageIdentitySwizzle << Recompiler::IR::ImageBankSwizzleShift);
+			Check(bank == word, name + ": the dispatch takes bank word " + std::to_string(word) + ", not " + std::to_string(bank));
 			Check(natural_texels.size() == 1u && fallback_texels.size() == 2u, name + ": one storage image per class");
 			if (natural_texels.size() != 1u) continue;
 			uint32_t written = 0;
@@ -2531,9 +3086,37 @@ alignas(256) std::array<uint8_t, TableTextures * 0x100u> g_table_texels {};
 alignas(256) std::array<uint32_t, 0x80u>                  g_tables {};
 alignas(256) std::array<uint32_t, TableLanes * 4u>        g_table_output {};
 
+constexpr uint32_t WideTableEntries = 131072u;
+constexpr std::array<std::pair<uint32_t, uint32_t>, 3> WideTableTextures {{{7u, 0u}, {65541u, 1u}, {131071u, 2u}}};
+alignas(256) std::array<uint32_t, WideTableEntries * 8u> g_wide_table {};
+
 struct RefusingImageHeap final: Recompiler::IR::ImageHeapSource {
 	bool Acquire(const Recompiler::IR::ImageHeapRequest&, Recompiler::IR::ImageHeapView&) override { return false; }
 };
+
+struct FixedKindHeap final: Recompiler::IR::ImageHeapSource {
+	bool     fixed = true;
+	uint64_t count = 0;
+	bool Acquire(const Recompiler::IR::ImageHeapRequest& request, Recompiler::IR::ImageHeapView& view) override {
+		fixed = fixed && !request.table && request.fixed_kinds.size() == 3u;
+		count = std::max(count, request.count);
+		view  = {.slots = 0x1000u, .slot_count = static_cast<uint32_t>(request.size / 4u)};
+		return true;
+	}
+};
+
+bool ComputeTableOnHeap(Recompiler::IR::ResourcePlan& plan, std::span<const uint32_t> user, uint64_t* count = nullptr) {
+	FixedKindHeap                          heap;
+	const Recompiler::IR::SrtRuntime       runtime {.user_data = user, .read_specialization_memory = ReadHostMemory,
+	                                                .image_heap = &heap};
+	Recompiler::IR::ResourceSnapshot       snapshot;
+	Recompiler::IR::ResourceSpecialization specialization;
+	const bool built = Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization);
+	if (count != nullptr) *count = heap.count;
+	return built && heap.fixed &&
+	       snapshot.image_tables.empty() && !specialization.images.empty() &&
+	       std::ranges::all_of(specialization.images, [](const auto& image) { return image.heap && image.table_capacity == 0u; });
+}
 
 bool ReadHostMemory(void*, uint64_t address, std::span<uint32_t> values) {
 	if (address == 0u) return false;
@@ -2566,14 +3149,29 @@ std::array<uint32_t, UserDataDwords> TableUserData(std::span<const uint32_t> ent
 	return user;
 }
 
-void RuntimeImageTables(const Gpu& gpu) {
+std::array<uint32_t, UserDataDwords> WideTableUserData() {
+	auto user = TableUserData({});
+	std::fill(g_wide_table.begin(), g_wide_table.end(), 0u);
+	for (const auto [entry, texture]: WideTableTextures) {
+		const auto descriptor = TableTexture(texture);
+		std::copy(descriptor.begin(), descriptor.end(), g_wide_table.begin() + entry * 8u);
+	}
+	user[2] = WideTableEntries;
+	const auto table = BufferDescriptor(g_wide_table.data(), WideTableEntries * 32u, 0u,
+	                                    0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u));
+	std::copy(table.begin(), table.end(), user.begin() + 4);
+	return user;
+}
+
+void RuntimeImageTables(const Gpu& gpu, bool wide = false) {
+	const std::string label = wide ? "run-time image table of 131072 entries" : "run-time image tables";
 	vk::PhysicalDeviceVulkan12Features supported12;
 	vk::PhysicalDeviceFeatures2        supported;
 	supported.pNext = &supported12;
 	gpu.physical.getFeatures2(&supported);
 	if (!supported12.runtimeDescriptorArray || !supported12.descriptorBindingVariableDescriptorCount ||
 	    !supported12.descriptorBindingPartiallyBound) {
-		std::printf("%s: run-time image tables: skipped, %s has no variable count descriptor arrays\n", Name, gpu.name.c_str());
+		std::printf("%s: %s: skipped, %s has no variable count descriptor arrays\n", Name, label.c_str(), gpu.name.c_str());
 		return;
 	}
 	constexpr std::array<uint32_t, 2> first_entries {0u, 1u};
@@ -2585,7 +3183,7 @@ void RuntimeImageTables(const Gpu& gpu) {
 	compute.wave_size          = WaveSize;
 	compute.host_subgroup_size = HostSubgroup;
 	compute.thread_ids_num     = 1;
-	const auto first_user = TableUserData(first_entries);
+	const auto first_user = wide ? WideTableUserData() : TableUserData(first_entries);
 	Recompiler::CompileOptions options;
 	options.stage              = ShaderType::Compute;
 	options.wave_size          = WaveSize;
@@ -2600,44 +3198,50 @@ void RuntimeImageTables(const Gpu& gpu) {
 	auto       plan       = Recompiler::IR::ExtractResourcePlan(translated.program);
 	Require(plan.info.images.size() == 1u && !plan.info.buffers.empty() &&
 	            plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor.has_value(),
-	        "run-time image tables: the program reads one image through a descriptor table");
+	        label + ": the program reads one image through a descriptor table");
 	auto& indirect        = *plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
 	indirect.table_source = plan.info.buffers.front().source;
 	indirect.table_array  = true;
-	indirect.table_mask   = 0x7fu;
+	indirect.table_mask   = wide ? WideTableEntries * 32u - 1u : 0x7fu;
 	indirect.table_offset = 0;
 	translated.program.descriptor_sources = plan.descriptor_sources;
+	uint64_t heap_entries = 0;
+	Require(ComputeTableOnHeap(plan, first_user, &heap_entries), label + ": a compute table reads the image heap");
+	Require(!wide || heap_entries == WideTableEntries,
+	        label + ": the image heap is asked for every entry of the table, not " + std::to_string(heap_entries));
+	plan.stage = ShaderType::Pixel;
 	Recompiler::IR::SetRuntimeImageTableLimit(TableLimit);
-	Recompiler::IR::SetComputeIndirectFloors(256, 8);
+	Recompiler::IR::ConfigureRecompiler();
 	RefusingImageHeap                      heap;
 	const Recompiler::IR::SrtRuntime       first {.user_data = first_user, .read_specialization_memory = ReadHostMemory,
 	                                              .image_heap = &heap};
-	Recompiler::IR::ResourceSnapshot       first_snapshot, live, snapshot;
+	Recompiler::IR::ResourceSnapshot       first_snapshot, snapshot;
 	Recompiler::IR::ResourceSpecialization fallback, natural;
 	const bool first_built = Recompiler::IR::MaterializeFallbackResources(plan, first, first_snapshot, fallback);
-	const auto user        = TableUserData(entries);
+	const auto user        = wide ? first_user : TableUserData(entries);
 	const Recompiler::IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadHostMemory, .image_heap = &heap};
-	const bool built = first_built && Recompiler::IR::MaterializeResources(plan, runtime, live, natural);
-	const bool aligned = built && Recompiler::IR::AlignResources(plan, live, natural, fallback, &snapshot);
+	const bool built = first_built && Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, natural);
 	Recompiler::IR::SetRuntimeImageTableLimit(0u);
+	plan.stage = ShaderType::Compute;
 	Require(built && fallback.images.size() == 1u && fallback.images[0].table_capacity == Recompiler::IR::RuntimeTableCapacity,
-	        "run-time image tables: the fallback reads its table from a run-time sized array");
-	Require(aligned, "run-time image tables: the fallback serves a dispatch with a longer table");
+	        label + ": the graphics fallback reads its table from a run-time sized array");
+	Require(natural == fallback, label + ": a longer table keeps the run-time sized variant");
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, fallback, 0u);
-	RequireValid(compiled.spirv, "run-time image tables");
+	RequireValid(compiled.spirv, label);
 	const auto info   = std::move(compiled.program).TakeCompiledInfo();
 	const auto& layout = info.bindings;
-	Require(layout.UsesRuntimeTables() && layout.UsesPushData(), "run-time image tables: the module reads base words");
+	Require(layout.UsesRuntimeTables() && layout.UsesPushData(), label + ": the module reads base words");
 	const auto subgroup32 = ComputeSubgroup32(gpu, TableLanes);
 	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
-		std::printf("%s: run-time image tables: skipped, the program needs a 32-lane compute subgroup\n", Name);
+		std::printf("%s: %s: skipped, the program needs a 32-lane compute subgroup\n", Name, label.c_str());
 		return;
 	}
 	std::vector<Recompiler::IR::RuntimeTableRange> ranges;
 	const auto live_slots = Recompiler::IR::RuntimeTableRanges(info.info.images, snapshot, ranges);
-	Require(live_slots == TableTextures + 1u && ranges.size() == 1u, "run-time image tables: one range of the live slots");
+	Require(live_slots == TableTextures + 1u && ranges.size() == 1u, label + ": one range of the live slots");
 
-	std::fill(g_table_output.begin(), g_table_output.end(), 0xdeadbeefu);
+	auto* output = wide ? g_wide_table.data() : g_table_output.data();
+	std::fill_n(output, TableLanes * 4u, 0xdeadbeefu);
 	std::vector<uint32_t> shader_data(layout.ShaderDataDwords(), 0u);
 	for (size_t i = 0; i < info.info.user_data_registers.size(); i++) {
 		shader_data[i] = user[info.info.user_data_registers[i] - info.user_data_base];
@@ -2658,7 +3262,7 @@ void RuntimeImageTables(const Gpu& gpu) {
 		shader_data[layout.MemorySizeDword() + index] = static_cast<uint32_t>(bytes);
 	}
 	Require(Recompiler::IR::WriteSnapshotWords(layout, info.info.buffers, snapshot, shader_data),
-	        "run-time image tables: the snapshot gives the table positions");
+	        label + ": the snapshot gives the table positions");
 	for (const auto& range: ranges) shader_data[layout.RuntimeTableDword() + range.root] = range.base;
 	Recompiler::IR::PushData push;
 	std::ranges::copy(shader_data, push.dwords.begin() + layout.push_data_start_dword);
@@ -2690,7 +3294,7 @@ void RuntimeImageTables(const Gpu& gpu) {
 			set_bindings.push_back({binding, vk::DescriptorType::eSampler, count, vk::ShaderStageFlagBits::eCompute, nullptr});
 		} else {
 			Require(Recompiler::IR::ImageBindingResourceClass(kind) == Recompiler::IR::ImageResourceClass::Sampled,
-			        "run-time image tables: unexpected binding " + std::to_string(static_cast<uint32_t>(kind)));
+			        label + ": unexpected binding " + std::to_string(static_cast<uint32_t>(kind)));
 			set_bindings.push_back({binding, vk::DescriptorType::eSampledImage, count, vk::ShaderStageFlagBits::eCompute, nullptr});
 		}
 	}
@@ -2772,7 +3376,7 @@ void RuntimeImageTables(const Gpu& gpu) {
 		for (uint32_t candidate = 0; candidate < TableTextures; ++candidate) {
 			if (table.slots[slot].dwords[0] == TableTexture(candidate)[0]) texture = candidate;
 		}
-		Require(texture != TableTextures, "run-time image tables: a live slot holds one of the test textures");
+		Require(texture != TableTextures, label + ": a live slot holds one of the test textures");
 		slot_infos.push_back({nullptr, textures[texture].view, vk::ImageLayout::eShaderReadOnlyOptimal});
 	}
 	vk::WriteDescriptorSet table_write;
@@ -2854,18 +3458,22 @@ void RuntimeImageTables(const Gpu& gpu) {
 		if (info.info.buffers.size() > index) std::memcpy(targets[index], buffers[index].mapped, buffers[index].bytes);
 	}
 	std::array<uint32_t, 4> expected {};
-	for (const auto entry: entries) expected[entry] ^= std::bit_cast<uint32_t>(1.0f);
+	if (wide) {
+		for (const auto [entry, texture]: WideTableTextures) expected[texture] ^= std::bit_cast<uint32_t>(1.0f);
+	} else {
+		for (const auto entry: entries) expected[entry] ^= std::bit_cast<uint32_t>(1.0f);
+	}
 	uint32_t wrong = 0;
 	for (uint32_t lane = 0; lane < TableLanes; ++lane) {
 		for (uint32_t c = 0; c < 4u; ++c) {
-			const auto value = g_table_output[lane * 4u + c];
+			const auto value = output[lane * 4u + c];
 			if (value != expected[c] && wrong++ < 4u) {
-				std::fprintf(stderr, "FAILED: run-time image tables: lane %u component %u read %08x, expected %08x\n", lane, c,
+				std::fprintf(stderr, "FAILED: %s: lane %u component %u read %08x, expected %08x\n", label.c_str(), lane, c,
 				             value, expected[c]);
 			}
 		}
 	}
-	Check(wrong == 0u, "run-time image tables: every lane combines the textures its table entries select");
+	Check(wrong == 0u, label + ": every lane combines the textures its table entries select");
 
 	gpu.device.destroyCommandPool(command_pool);
 	gpu.device.destroyDescriptorPool(pool);
@@ -3117,8 +3725,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	texture_count = std::max(texture_count, 1u);
 	const auto texel_bytes = size_t {entries} * 0x100u;
 	const auto table_bytes = std::max<size_t>(size_t {entries} * 32u, TableLanes * 16u);
-	auto* texels = static_cast<uint8_t*>(std::aligned_alloc(256, texel_bytes));
-	auto* table  = static_cast<uint32_t*>(std::aligned_alloc(256, (table_bytes + 255u) & ~size_t {255u}));
+	auto* texels = static_cast<uint8_t*>(::operator new(texel_bytes, std::align_val_t {256}));
+	auto* table  = static_cast<uint32_t*>(::operator new((table_bytes + 255u) & ~size_t {255u}, std::align_val_t {256}));
 	std::memset(texels, 0, texel_bytes);
 	const auto texture_descriptor = [&](uint32_t texture) {
 		const auto base = reinterpret_cast<uintptr_t>(texels + size_t {texture} * 0x100u) >> 8u;
@@ -3174,8 +3782,10 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	auto [fallback_program, plan] = translate();
 	auto natural_program          = std::move(translate().first);
 	const bool lane_local = fallback_program.program.lane_local;
+	Require(ComputeTableOnHeap(plan, first_user), "table cost: a compute table reads the image heap");
+	plan.stage = ShaderType::Pixel;
 	Recompiler::IR::SetRuntimeImageTableLimit(TableCostLimit);
-	Recompiler::IR::SetComputeIndirectFloors(256, 8);
+	Recompiler::IR::ConfigureRecompiler();
 	RefusingImageHeap                      heap;
 	const Recompiler::IR::SrtRuntime       first {.user_data = first_user, .read_specialization_memory = ReadHostMemory,
 	                                              .image_heap = &heap};
@@ -3184,9 +3794,12 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	const bool first_built = Recompiler::IR::MaterializeFallbackResources(plan, first, first_snapshot, fallback);
 	const auto user        = user_for(entries);
 	const Recompiler::IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadHostMemory, .image_heap = &heap};
+	Recompiler::IR::ResourceSpecialization live_fallback;
 	const bool built   = first_built && Recompiler::IR::MaterializeResources(plan, runtime, live, natural);
-	const bool aligned = built && Recompiler::IR::AlignResources(plan, live, natural, fallback, &snapshot);
+	const bool aligned = built && Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, live_fallback) &&
+	                     live_fallback == fallback;
 	Recompiler::IR::SetRuntimeImageTableLimit(0u);
+	plan.stage = ShaderType::Compute;
 	Require(built && aligned && fallback.images.size() == 1u &&
 	            fallback.images[0].table_capacity == Recompiler::IR::RuntimeTableCapacity,
 	        "table cost: the fallback reads its table from a run-time sized array and serves the dispatch");
@@ -3199,8 +3812,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	const auto subgroup32    = ComputeSubgroup32(gpu, TableLanes);
 	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
 		std::printf("%s: table cost: skipped, the program needs a 32-lane compute subgroup\n", Name);
-		std::free(texels);
-		std::free(table);
+		::operator delete(texels, std::align_val_t {256});
+		::operator delete(table, std::align_val_t {256});
 		return;
 	}
 	std::vector<SampledTexture> textures(texture_count);
@@ -3297,8 +3910,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 		gpu.device.destroyImage(texture.image);
 		gpu.device.freeMemory(texture.memory);
 	}
-	std::free(texels);
-	std::free(table);
+	::operator delete(texels, std::align_val_t {256});
+	::operator delete(table, std::align_val_t {256});
 }
 
 int main(int argc, char** argv) {
@@ -3314,20 +3927,32 @@ int main(int argc, char** argv) {
 		PortedOpcodeValues(*gpu);
 	} else if (test == "narrow-image-atomic") {
 		NarrowImageAtomic(*gpu);
+	} else if (test == "narrow-image-atomic-subgroups") {
+		NarrowImageAtomicAcrossSubgroups(*gpu);
+	} else if (test == "narrow-image-atomic-ops") {
+		NarrowImageAtomicOps(*gpu);
 	} else if (test == "runtime-format-stores") {
 		RuntimeFormatStores(*gpu);
 		RuntimeFormatLoads16(*gpu);
+		RuntimeSwizzledAddressing(*gpu);
+		RuntimeFeedingStrides(*gpu);
+	} else if (test == "dispatch-modes") {
+		DispatchModesShareOneModule(*gpu);
+	} else if (test == "call-program") {
+		CallProgramLinkedOffline(*gpu);
 	} else if (test == "direct-image-banks") {
 		DirectImageBanks(*gpu);
 	} else if (test == "runtime-image-tables") {
 		RuntimeImageTables(*gpu);
+	} else if (test == "runtime-image-table-wide") {
+		RuntimeImageTables(*gpu, true);
 	} else if (test == "runtime-image-tables-cost") {
 		const auto arg = [&](int index, uint32_t fallback) {
 			return argc > index ? static_cast<uint32_t>(std::strtoul(argv[index], nullptr, 10)) : fallback;
 		};
 		RuntimeImageTablesCost(*gpu, arg(2, 60000u), arg(3, 64u), arg(4, 4096u), arg(5, 256u), arg(6, 12u));
-	} else if (test == "sampler-spill" || test == "correlated-phi") {
-		const auto* name = test == "sampler-spill" ? "sampler spill" : "correlated phi";
+	} else if (test == "sampler-spill" || test == "correlated-phi" || test == "divergent-waterfall") {
+		const auto* name = test == "sampler-spill" ? "sampler spill" : test == "correlated-phi" ? "correlated phi" : "divergent waterfall";
 		const auto subgroup32 = ComputeSubgroup32(*gpu, HostSubgroup);
 		if (subgroup32 == Subgroup32::Unavailable) {
 			std::printf("%s: %s: skipped, %s has no 32-lane compute subgroup\n", Name, name, gpu->name.c_str());
@@ -3338,7 +3963,8 @@ int main(int argc, char** argv) {
 		            name, subgroup32 == Subgroup32::Required ? "requesting" : "using native", HostSubgroup,
 		            gpu->compute_subgroup, gpu->min_subgroup, gpu->max_subgroup);
 		if (test == "sampler-spill") SamplerSpill(*gpu);
-		else CorrelatedPhiExecution(*gpu);
+		else if (test == "correlated-phi") CorrelatedPhiExecution(*gpu);
+		else DivergentWaterfall(*gpu);
 	} else {
 		SumOfAbsoluteDifferences(*gpu);
 		ByteAverage(*gpu);

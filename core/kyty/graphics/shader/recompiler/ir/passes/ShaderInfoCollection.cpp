@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fmt/format.h>
+#include <optional>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
@@ -129,9 +130,7 @@ void CollectComputeInputs(const ShaderComputeInputInfo* compute, ShaderInfo& inf
 	if (compute->thread_ids_num > 0 || compute->tg_size_en) {
 		AddInput(info, StageInputKind::LocalInvocationIndex, 0, 1, "gl_LocalInvocationIndex");
 	}
-	if (compute->dispatch_thread_dimensions) {
-		AddInput(info, StageInputKind::GlobalInvocationId, 0, 3, "gl_GlobalInvocationID");
-	}
+	AddInput(info, StageInputKind::GlobalInvocationId, 0, 3, "gl_GlobalInvocationID");
 }
 
 void AddBuiltinInput(ShaderInfo& info, StageInputKind kind) {
@@ -370,13 +369,21 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 					auto selected = memory;
 					selected.resource = resource;
 					const auto bits = StorageBufferElementBits(program, selected);
-					info.buffer_u8 |= bits == 8u;
-					info.buffer_u16 |= bits == 16u;
+					constexpr auto live_format = RuntimeBufferAddressing | RuntimeBufferFormat;
+					const bool uses_live_format = memory.formatted && !memory.typed &&
+					    (info.buffers[resource].packed_stride & live_format) == live_format;
+					info.buffer_u8 |= bits == 8u || uses_live_format;
+					info.buffer_u16 |= bits == 16u || uses_live_format;
 				};
 				collect_element(memory.resource);
 				for (const auto child: info.buffers[memory.resource].indirect_resources)
 					collect_element(child);
-				if ((info.buffers[memory.resource].packed_stride & (1u << 20u)) != 0u) {
+				const auto packed = info.buffers[memory.resource].packed_stride;
+				const auto* compute = program.stage == ShaderType::Compute ? input_info.compute : nullptr;
+				const bool narrow_subgroups = compute != nullptr && compute->host_subgroup_size != 0u &&
+				                              compute->host_subgroup_size < 32u;
+				if ((packed & (1u << 20u)) != 0u ||
+				    ((packed & RuntimeBufferAddressing) != 0u && compute != nullptr && !narrow_subgroups)) {
 					if (program.stage != ShaderType::Compute) {
 						return Fail(fmt::format(
 						    "buffer ADD_TID is only valid for compute shaders: hash=0x{:016x} "
@@ -464,7 +471,15 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			const auto component = inst.Arg(1).U32();
 			switch (kind) {
 				case StageInputKind::PackedAncillary:
-					return Fail("packed pixel ancillary input has an unsupported live use");
+					if (program.stage != ShaderType::Pixel || component != 0u ||
+					    !input_info.pixel->ps_ancillary) {
+						return Fail("packed pixel ancillary input is invalid");
+					}
+					inputs.AddBuiltin(StageInputKind::Layer);
+					if (input_info.pixel->ps_sample_shading) {
+						inputs.AddBuiltin(StageInputKind::SampleId);
+					}
+					break;
 				case StageInputKind::Layer:
 				case StageInputKind::SampleId:
 					if (program.stage != ShaderType::Pixel || component != 0u) {
@@ -507,7 +522,10 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				case StageInputKind::Parameter:
 				default: return Fail("typed builtin kind is invalid");
 			}
-			inputs.AddBuiltin(kind);
+			if (kind != StageInputKind::SampleId || program.stage != ShaderType::Pixel ||
+			    input_info.pixel->ps_sample_shading) {
+				inputs.AddBuiltin(kind);
+			}
 			break;
 		}
 		case ValueOpcode::SetAttribute: {
@@ -672,6 +690,15 @@ static std::optional<BufferWriteSpan> ProveBufferWrite(Value offset, uint64_t sc
 	return BufferWriteSpan {static_cast<uint32_t>(base), varies};
 }
 
+static bool IsUnconditionalOrDispatchBound(Value value, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (value == Value(true) || IsDispatchBoundTest(value)) return true;
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || inst->GetOpcode() != ValueOpcode::LogicalAnd || depth > 16u) return false;
+	return IsUnconditionalOrDispatchBound(inst->Arg(0), depth + 1u) &&
+	       IsUnconditionalOrDispatchBound(inst->Arg(1), depth + 1u);
+}
+
 static void CollectProvenBufferWrites(Program& program, const ShaderComputeInputInfo& input) {
 	if (program.table_mode || program.dispatcher_fallback || program.info.uses_dma ||
 	    program.has_address_writes || program.blocks.size() != 2) {
@@ -708,7 +735,7 @@ static void CollectProvenBufferWrites(Program& program, const ShaderComputeInput
 			const auto scalar = inst.Arg(3).Resolve();
 			const auto exec = inst.Arg(inst.NumArgs() - 1).Resolve();
 			if (!index.IsImmediate() || index.U32() != 0 || !scalar.IsImmediate() ||
-			    !exec.IsImmediate() || !exec.U1()) {
+			    !IsUnconditionalOrDispatchBound(exec)) {
 				return;
 			}
 			const auto span = ProveBufferWrite(offset, uint64_t {scalar.U32()} + mem.offset,
@@ -722,6 +749,149 @@ static void CollectProvenBufferWrites(Program& program, const ShaderComputeInput
 		std::ranges::sort(spans);
 		spans.erase(std::unique(spans.begin(), spans.end()), spans.end());
 		program.info.buffers[i].proven_writes = std::move(spans);
+	}
+}
+
+static constexpr size_t MaxBufferReachTerms = 64;
+
+static std::optional<BufferReachTerm> BufferReachOf(const Inst& inst, const MemoryInfo& mem,
+                                                    const ShaderComputeInputInfo& input) {
+	constexpr size_t Local = 1, Group = 4, Global = 7, User = 10, Size = 12;
+	const auto op            = inst.GetOpcode();
+	const bool constant_read = op == ValueOpcode::ReadConstBuffer;
+	BufferReachTerm term;
+	const auto leaf = [&](Value value) -> std::optional<size_t> {
+		const auto* source = value.TryInstruction();
+		if (source == nullptr) return {};
+		uint64_t mask = UINT32_MAX;
+		const auto immediate = [&](size_t arg) {
+			const auto resolved = source->Arg(arg).Resolve();
+			return resolved.IsImmediate() && resolved.GetType() == Type::U32 ? std::optional {resolved.U32()} : std::nullopt;
+		};
+		if (source->GetOpcode() == ValueOpcode::BitFieldUExtract) {
+			const auto offset = immediate(1);
+			const auto count  = immediate(2);
+			if (!offset || *offset != 0u || !count || *count == 0u || *count > 32u) return {};
+			mask   = (uint64_t {1} << *count) - 1u;
+			source = source->Arg(0).Resolve().TryInstruction();
+		} else if (source->GetOpcode() == ValueOpcode::BitwiseAnd32) {
+			auto bits = immediate(1);
+			auto from = source->Arg(0).Resolve();
+			if (!bits) {
+				bits = immediate(0);
+				from = source->Arg(1).Resolve();
+			}
+			if (!bits || (uint64_t {*bits} & (uint64_t {*bits} + 1u)) != 0u) return {};
+			mask   = *bits;
+			source = from.TryInstruction();
+		}
+		if (source == nullptr) return {};
+		if (source->GetOpcode() == ValueOpcode::GetUserData) {
+			if (mask != UINT32_MAX || source->Arg(0).GetType() != Type::ScalarReg) return {};
+			const auto reg = RegIndex(source->Arg(0).ScalarRegister());
+			for (size_t slot = 0; slot < term.user_registers.size(); ++slot) {
+				if (term.user_registers[slot] == BufferReachTerm::NoUserData) term.user_registers[slot] = reg;
+				if (term.user_registers[slot] == reg) return User + slot;
+			}
+			return {};
+		}
+		if (source->GetOpcode() != ValueOpcode::GetBuiltin) return {};
+		const auto kind = immediate(0);
+		const auto axis = immediate(1);
+		if (!kind || !axis || *axis >= 3u) return {};
+		switch (static_cast<StageInputKind>(*kind)) {
+			case StageInputKind::LocalInvocationId:
+				if (std::max(input.threads_num[*axis], 1u) - 1u > mask) return {};
+				return Local + *axis;
+			case StageInputKind::WorkgroupId: return mask == UINT32_MAX ? std::optional {Group + *axis} : std::nullopt;
+			case StageInputKind::GlobalInvocationId:
+				return mask == UINT32_MAX ? std::optional {Global + *axis} : std::nullopt;
+			default: return {};
+		}
+	};
+	const auto resolve = [](Value value) { return value.Resolve(); };
+	const auto affine  = [&](Value value) { return AffineIndex<Size>(value, resolve, leaf); };
+	const std::array<uint64_t, Size> zero {};
+	const auto index  = constant_read ? std::optional {zero} : affine(inst.Arg(1));
+	const auto offset = affine(inst.Arg(constant_read ? 1u : 2u));
+	const auto scalar = constant_read ? std::optional {zero} : affine(inst.Arg(3));
+	if (!index || !offset || !scalar) return {};
+	const auto fill = [](const std::array<uint64_t, Size>& form, uint64_t constant, BufferReachAffine& out) {
+		const auto narrow = [](uint64_t value, uint32_t& to) {
+			to = static_cast<uint32_t>(value);
+			return value <= UINT32_MAX;
+		};
+		bool fits = narrow(form[0] + constant, out.constant);
+		for (uint32_t axis = 0; axis < 3u; ++axis) {
+			fits = fits && narrow(form[Local + axis], out.local[axis]) && narrow(form[Group + axis], out.group[axis]) &&
+			       narrow(form[Global + axis], out.global[axis]);
+		}
+		for (size_t slot = 0; slot < out.user.size(); ++slot) fits = fits && narrow(form[User + slot], out.user[slot]);
+		return fits;
+	};
+	std::array<uint64_t, Size> bytes {};
+	for (size_t slot = 0; slot < Size; ++slot) bytes[slot] = (*offset)[slot] + (*scalar)[slot];
+	if (!fill(*index, 0u, term.index) || !fill(bytes, constant_read ? mem.offset & ~3u : mem.offset, term.bytes)) return {};
+	term.width = constant_read ? 4u : mem.formatted || mem.typed ? 16u : BufferComponentCount(op) * 4u;
+	return term;
+}
+
+static void CollectBufferReach(Program& program, const ShaderComputeInputInfo& input) {
+	auto& buffers = program.info.buffers;
+	for (auto& buffer: buffers) buffer.reach.clear();
+	if (program.table_mode || program.dispatcher_fallback || program.has_address_writes) return;
+	std::vector<std::vector<BufferReachTerm>> terms(buffers.size());
+	std::vector<uint8_t>                      unbounded(buffers.size(), 0u);
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (BufferAccessOf(op) == BufferAccess::None) {
+				for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
+					if (inst.Arg(arg).GetType() == Type::BufferResource) return;
+				}
+				continue;
+			}
+			const auto& mem = program.memory_info[inst.Flags<MemoryFlags>().index];
+			if ((mem.kind != ResourceKind::Buffer && mem.kind != ResourceKind::ScalarBuffer) || mem.resource >= buffers.size()) {
+				return;
+			}
+			if (unbounded[mem.resource] != 0u) continue;
+			const auto& buffer = buffers[mem.resource];
+			const bool  plain  = buffer.indirect_root == BufferResource::NoIndirectBuffer && buffer.indirect_resources.empty() &&
+			                   !buffer.indirect_write_table && (buffer.packed_stride & ((1u << 14u) | (1u << 20u))) == 0u;
+			const auto term = plain ? BufferReachOf(inst, mem, input) : std::nullopt;
+			if (!term) {
+				unbounded[mem.resource] = 1u;
+				terms[mem.resource].clear();
+				continue;
+			}
+			terms[mem.resource].push_back(*term);
+		}
+	}
+	const auto shape = [](BufferReachTerm term) {
+		term.bytes.constant = 0u;
+		term.width          = 0u;
+		return term;
+	};
+	for (size_t i = 0; i < buffers.size(); ++i) {
+		if (unbounded[i] != 0u || terms[i].empty()) continue;
+		auto& list = terms[i];
+		std::ranges::sort(list, [&](const BufferReachTerm& a, const BufferReachTerm& b) {
+			return shape(a) < shape(b) || (shape(a) == shape(b) && a.bytes.constant < b.bytes.constant);
+		});
+		std::vector<BufferReachTerm> merged;
+		bool                         fits = true;
+		for (const auto& term: list) {
+			if (merged.empty() || shape(merged.back()) != shape(term)) {
+				merged.push_back(term);
+				continue;
+			}
+			auto&          last = merged.back();
+			const uint64_t end  = std::max(uint64_t {last.bytes.constant} + last.width, uint64_t {term.bytes.constant} + term.width);
+			fits                = fits && end - last.bytes.constant <= UINT32_MAX;
+			last.width          = static_cast<uint32_t>(end - last.bytes.constant);
+		}
+		if (fits && merged.size() <= MaxBufferReachTerms) buffers[i].reach = std::move(merged);
 	}
 }
 
@@ -759,7 +929,10 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	if (program.stage != ShaderType::Compute && program.has_address_writes) {
 		program.has_address_writes = inputs.address_writes;
 	}
-	if (program.stage == ShaderType::Compute) CollectProvenBufferWrites(program, *input_info.compute);
+	if (program.stage == ShaderType::Compute) {
+		CollectProvenBufferWrites(program, *input_info.compute);
+		CollectBufferReach(program, *input_info.compute);
+	}
 	for (uint32_t index = 0; index < inputs.user_data.size(); index++) {
 		if (inputs.user_data[index]) info.user_data_registers.push_back(index);
 	}
