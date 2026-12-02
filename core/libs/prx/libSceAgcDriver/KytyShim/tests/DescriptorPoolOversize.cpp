@@ -98,6 +98,37 @@ bool CheckSubmittedRetirement(DescriptorHeap& heap, MasterSemaphore& timeline, v
 }
 #endif
 
+bool CheckCompletedPoolReuse(GraphicContext& graphics) {
+	const std::array bindings {vk::DescriptorSetLayoutBinding {
+	    .binding = 0, .descriptorType = vk::DescriptorType::eUniformTexelBuffer,
+	    .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}};
+	const vk::DescriptorSetLayoutCreateInfo info {.bindingCount = 1, .pBindings = bindings.data()};
+	vk::DescriptorSetLayout layout;
+	if (graphics.device.createDescriptorSetLayout(&info, nullptr, &layout) != vk::Result::eSuccess) return false;
+	DescriptorHeap::RegisterLayout(layout, bindings);
+	bool passed = true;
+	{
+		MasterSemaphore master(graphics);
+		DescriptorHeap heap(graphics, master);
+		for (unsigned i = 0; i < 8; ++i) {
+			if (!heap.Commit(layout)) passed = false;
+		}
+		const vk::SemaphoreSignalInfo completed {.semaphore = master.Handle(), .value = master.NextTick()};
+		if (graphics.device.signalSemaphore(&completed) != vk::Result::eSuccess) passed = false;
+		master.Refresh();
+		const auto before = MemoryTelemetry::live_objects<vk::DescriptorPool>.load();
+		if (!heap.Commit(layout)) passed = false;
+		const auto after = MemoryTelemetry::live_objects<vk::DescriptorPool>.load();
+		std::printf("completed_pool_reuse live_before=%llu live_after=%llu\n",
+		            static_cast<unsigned long long>(before), static_cast<unsigned long long>(after));
+		passed = passed && before == after;
+		const vk::SemaphoreSignalInfo finish {.semaphore = master.Handle(), .value = master.CurrentTick()};
+		if (graphics.device.signalSemaphore(&finish) != vk::Result::eSuccess) passed = false;
+	}
+	graphics.device.destroyDescriptorSetLayout(layout, nullptr);
+	return passed;
+}
+
 bool RequireVulkan() {
 	const char* value = std::getenv("ANYPS5_REQUIRE_VULKAN");
 	return value != nullptr && value[0] != '\0' && value[0] != '0';
@@ -114,6 +145,11 @@ int main() {
 	KytyShimTests::TestVulkanDevice vulkan;
 	if (const char* reason = vulkan.Initialize(); reason != nullptr) {
 		return SkipOrFail(reason);
+	}
+
+	if (!CheckCompletedPoolReuse(vulkan.graphics)) {
+		std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED to reuse a completed compatible pool\n");
+		return 1;
 	}
 
 	const auto& limits = vulkan.graphics.GetPhysicalDeviceProperties().limits;
