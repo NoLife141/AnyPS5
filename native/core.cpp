@@ -46,7 +46,6 @@ const QString executableSuffix;
 const auto gameExecutable = u"eboot.elf"_s;
 #endif
 const QStringList moduleDirs{u"sce_module"_s, u"sce_modules"_s, u"prx"_s};
-const QRegularExpression cacheToken(uR"(\A[A-Za-z0-9][A-Za-z0-9._-]{0,80}\z)"_s);
 const QRegularExpression envName(uR"(\A[A-Za-z_][A-Za-z0-9_]*\z)"_s);
 
 [[noreturn]] void fail(const QString& message)
@@ -113,24 +112,6 @@ QProcessEnvironment titleEnvironment(const Game& game, const Runtime& runtime)
         environment.insert(name, value);
     }
     return environment;
-}
-
-QString buildPath(const Runtime& runtime)
-{
-    if (!runtime.buildDir.isEmpty())
-        return runtime.buildDir;
-    return runtime.checkout.isEmpty() ? QString{} : join(runtime.checkout, u"build"_s);
-}
-
-bool validCacheIdentity(const Game& game)
-{
-    return cacheToken.match(game.titleId).hasMatch() && cacheToken.match(game.version).hasMatch()
-        && !game.titleId.contains(u".."_s) && !game.version.contains(u".."_s);
-}
-
-QString cachePrefix(const Game& game)
-{
-    return game.titleId + u'_' + game.version + u'.';
 }
 
 } // namespace
@@ -206,6 +187,8 @@ Game Game::fromJson(const QJsonObject& value)
     game.relinkerArguments = value.value(u"relinker_arguments"_s).toString();
     game.environment = value.value(u"environment"_s).toString();
     game.audit = value.value(u"audit"_s).toBool();
+    game.precookStore = value.value(u"precook_store"_s).toString();
+    game.effectBundle = value.value(u"effect_bundle"_s).toString();
     return game;
 }
 
@@ -217,7 +200,8 @@ QJsonObject Game::toJson() const
         {u"archive_member"_s, archiveMember}, {u"archive_content"_s, archiveContent}, {u"artwork"_s, artwork},
         {u"title_id"_s, titleId}, {u"version"_s, version}, {u"module_parent"_s, moduleParent}, {u"intel"_s, intel},
         {u"copy_assets"_s, copyAssets}, {u"arguments"_s, arguments}, {u"relinker_arguments"_s, relinkerArguments},
-        {u"environment"_s, environment}, {u"audit"_s, audit},
+        {u"environment"_s, environment}, {u"audit"_s, audit}, {u"precook_store"_s, precookStore},
+        {u"effect_bundle"_s, effectBundle},
     };
 }
 
@@ -227,7 +211,7 @@ Runtime Runtime::fromJson(const QJsonObject& value)
     return {
         value.value(u"checkout"_s).toString(), value.value(u"build_dir"_s).toString(),
         value.value(u"relinker"_s).toString(), value.value(u"libraries"_s).toString(),
-        value.value(u"cooker"_s).toString(), value.value(u"tool_paths"_s).toString(),
+        value.value(u"tool_paths"_s).toString(),
         tracked.isEmpty() ? branch : tracked,
     };
 }
@@ -236,15 +220,22 @@ QJsonObject Runtime::toJson() const
 {
     return {
         {u"checkout"_s, checkout}, {u"build_dir"_s, buildDir}, {u"relinker"_s, relinker}, {u"libraries"_s, libraries},
-        {u"cooker"_s, cooker}, {u"tool_paths"_s, toolPaths}, {u"upstream_branch"_s, upstreamBranch},
+        {u"tool_paths"_s, toolPaths}, {u"upstream_branch"_s, upstreamBranch},
     };
+}
+
+QString Runtime::buildFolder() const
+{
+    if (!buildDir.isEmpty())
+        return buildDir;
+    return checkout.isEmpty() ? QString{} : join(checkout, u"build"_s);
 }
 
 QString Runtime::relinkerPath() const
 {
     if (!relinker.isEmpty())
         return relinker;
-    const auto build = buildPath(*this);
+    const auto build = buildFolder();
     return build.isEmpty() ? QString{} : join(build, u"core/relinker/relinker"_s + executableSuffix);
 }
 
@@ -252,26 +243,8 @@ QString Runtime::librariesPath() const
 {
     if (!libraries.isEmpty())
         return libraries;
-    const auto build = buildPath(*this);
+    const auto build = buildFolder();
     return build.isEmpty() ? QString{} : join(build, u"core/libs/libs"_s);
-}
-
-QString Runtime::cookerPath() const
-{
-    if (!cooker.isEmpty())
-        return cooker;
-    const auto build = buildPath(*this);
-    if (build.isEmpty())
-        return {};
-    const auto filename = u"kyty_precache"_s + executableSuffix;
-    const QStringList candidates{
-        join(build, u"precache-tool/"_s + filename), join(build, u"tools/precache/"_s + filename),
-        join(build, filename),
-    };
-    for (const auto& file : candidates)
-        if (QFileInfo(file).isFile())
-            return file;
-    return candidates.first();
 }
 
 QProcessEnvironment Runtime::environment() const
@@ -418,20 +391,9 @@ void validateGameEnvironment(const Game& game)
     titleEnvironment(game, {});
 }
 
-QString cookPrerequisite(const Game& game, const Runtime& runtime)
+QProcessEnvironment gameEnvironment(const Game& game, const Runtime& runtime)
 {
-    if (!QFileInfo(runtime.cookerPath()).isFile())
-        return u"Choose the native precook executable in Runtime setup."_s;
-    if (game.directory.isEmpty() || !QFileInfo(game.directory).isDir())
-        return u"Prepare the game runtime before precooking."_s;
-    if (!validCacheIdentity(game))
-        return u"Set the exact title ID and content version in Edit game."_s;
-    const auto prefix = cachePrefix(game);
-    for (const auto& file : QDir(game.cache()).entryInfoList(QDir::Files)) {
-        if (file.fileName().startsWith(prefix) && QStringList{u"kpm"_s, u"code"_s, u"shaders"_s}.contains(file.suffix()))
-            return {};
-    }
-    return u"Play to record variants or import a matching recipe set."_s;
+    return titleEnvironment(game, runtime);
 }
 
 Command launchCommand(const Game& game, const Runtime& runtime, const QString& mountedApp0)
@@ -456,25 +418,6 @@ Command launchCommand(const Game& game, const Runtime& runtime, const QString& m
         env.insert(u"KYTY_SHADER_VARIANT_LOG"_s, u"1"_s);
     }
     return {binary, lines(game.arguments), game.directory, env};
-}
-
-Command cookCommand(const Game& game, const Runtime& runtime, int seconds, bool modulesOnly)
-{
-    if (const auto missing = cookPrerequisite(game, runtime); !missing.isEmpty())
-        fail(missing);
-    if (seconds < 3 || seconds > 86400)
-        fail(u"Set a time limit between 3 seconds and 24 hours."_s);
-    QStringList arguments{pathText(game.directory), game.titleId, game.version, QString::number(seconds)};
-    if (modulesOnly)
-        arguments.push_back(u"--modules-only"_s);
-    auto env = titleEnvironment(game, runtime);
-    env.insert(u"KYTY_PIPELINE_MANIFEST"_s, u"1"_s);
-    env.insert(u"KYTY_SHADER_CACHE"_s, u"1"_s);
-    env.insert(u"KYTY_RECORD_PIPELINE_MANIFEST"_s, u"0"_s);
-    env.insert(u"KYTY_GRAPHICS_DEBUG_DUMP"_s, u"0"_s);
-    env.insert(u"KYTY_STARTUP_WAIT_SECONDS"_s, u"0"_s);
-    const auto cooker = pathText(runtime.cookerPath());
-    return {cooker, arguments, QFileInfo(cooker).absolutePath(), env};
 }
 
 namespace {
@@ -865,94 +808,6 @@ void refreshLibraries(const Game& game, const Runtime& runtime, const Write& wri
         report(write, u"Previous libraries saved at %1."_s.arg(backup));
 }
 
-void importRecipes(const Game& game, const QString& source, const Write& write)
-{
-    if (game.directory.isEmpty() || !QFileInfo(game.directory).isDir())
-        fail(u"Prepare the game runtime before importing recipes."_s);
-    if (!validCacheIdentity(game))
-        fail(u"Set the exact title ID and content version before importing recipes."_s);
-    const auto prefix = cachePrefix(game);
-    static const QRegularExpression allowed(uR"(\A[A-Za-z0-9._-]+\.(?:kpm|code)\z)"_s);
-    auto matches = [&](const QString& name) { return name.startsWith(prefix) && allowed.match(name).hasMatch(); };
-    QTemporaryDir stage(join(game.directory, u".recipe-import-XXXXXX"_s));
-    if (!stage.isValid())
-        fail(u"Cannot stage the recipe files. Check runtime folder access."_s);
-    const QFileInfo selected(source);
-    if (selected.isDir()) {
-        const auto child = join(selected.absoluteFilePath(), u"_PipelineCache"_s);
-        const QDir folder(QFileInfo(child).isDir() ? child : selected.absoluteFilePath());
-        for (const auto& file : folder.entryInfoList(QDir::Files))
-            if (matches(file.fileName()))
-                copyFile(file.filePath(), join(stage.path(), file.fileName()));
-    } else {
-        if (!selected.isFile() || selected.suffix().compare(u"zip"_s, Qt::CaseInsensitive) != 0)
-            fail(u"Choose a recipe directory or ZIP archive."_s);
-        const auto environment = QProcessEnvironment::systemEnvironment();
-        const auto unzip = findTool(u"unzip"_s, environment);
-        auto tar = findTool(u"bsdtar"_s, environment);
-#ifdef Q_OS_WIN
-        if (tar.isEmpty())
-            tar = findTool(u"tar"_s, environment);
-#endif
-        if (unzip.isEmpty() && tar.isEmpty())
-            fail(u"ZIP import requires unzip or bsdtar. You can also import the extracted directory."_s);
-        const auto archive = selected.absoluteFilePath();
-        const auto entries = unzip.isEmpty()
-            ? checked({tar, {u"-tf"_s, archive}, stage.path(), environment}, {}, 60'000)
-            : checked({unzip, {u"-Z1"_s, archive}, stage.path(), environment}, {}, 60'000);
-        static const QRegularExpression safeEntry(uR"(\A(?:[A-Za-z0-9._ -]+/)*[A-Za-z0-9._-]+\z)"_s);
-        for (const auto& entry : lines(entries)) {
-            const auto name = entry.section(u'/', -1);
-            if (!matches(name))
-                continue;
-            if (!safeEntry.match(entry).hasMatch() || entry.split(u'/').contains(QStringLiteral("..")))
-                fail(u"The ZIP contains an unsupported recipe path %1."_s.arg(entry));
-            const auto target = join(stage.path(), name);
-            if (existsOrLink(target))
-                fail(u"The ZIP contains more than one recipe named %1."_s.arg(name));
-            if (unzip.isEmpty())
-                checked({tar, {u"-xOf"_s, archive, u"--"_s, entry}, stage.path(), environment}, {}, 0, target);
-            else
-                checked({unzip, {u"-p"_s, archive, entry}, stage.path(), environment}, {}, 0, target);
-        }
-    }
-
-    const auto files = QDir(stage.path()).entryInfoList(QDir::Files);
-    if (files.isEmpty())
-        fail(u"No .kpm or .code files matched %1"_s.arg(prefix));
-    const auto destination = game.cache();
-    makeDirectory(destination);
-    auto digest = [](const QString& path) {
-        QFile file(path);
-        QCryptographicHash sha(QCryptographicHash::Sha256);
-        if (!file.open(QIODevice::ReadOnly) || !sha.addData(&file))
-            fail(u"Cannot verify %1."_s.arg(path));
-        return sha.result();
-    };
-    for (const auto& file : files) {
-        const QFileInfo target(join(destination, file.fileName()));
-        if (existsOrLink(target.filePath()) && (!target.isFile() || target.isSymLink() || target.size() != file.size()
-                                               || digest(target.filePath()) != digest(file.filePath())))
-            fail(u"Existing cache differs for %1. Use a separate runtime for this recipe set."_s.arg(file.fileName()));
-    }
-    QStringList installed;
-    for (const auto& file : files) {
-        const auto target = join(destination, file.fileName());
-        if (existsOrLink(target))
-            continue;
-        if (!QFile::rename(file.filePath(), target)) {
-            for (const auto& item : installed)
-                QFile::remove(item);
-            fail(u"Could not install %1. Existing recipes were kept."_s.arg(file.fileName()));
-        }
-        installed.push_back(target);
-    }
-    for (const auto& path : installed)
-        report(write, u"Imported %1."_s.arg(QFileInfo(path).fileName()));
-    if (installed.isEmpty())
-        report(write, u"The matching recipes are already present."_s);
-}
-
 namespace {
 
 Command gitCommand(const QString& directory, const QStringList& arguments, const Runtime& runtime)
@@ -1068,19 +923,14 @@ QString buildRuntime(const Runtime& runtime, const Write& write)
     const auto root = checkoutRoot(runtime);
     if (checkoutBranch(root, runtime) != runtime.upstreamBranch)
         fail(u"Check out %1 before building this source."_s.arg(runtime.upstreamBranch));
-    const auto build = pathText(buildPath(runtime));
+    const auto build = pathText(runtime.buildFolder());
     const auto env = runtime.environment();
     const auto cmake = findTool(u"cmake"_s, env);
     if (cmake.isEmpty())
         fail(u"CMake is unavailable. Add the toolchain bin folders in Runtime setup."_s);
     if (!QFileInfo(join(build, u"CMakeCache.txt"_s)).isFile()) {
-#ifdef Q_OS_WIN
         const auto gcc = u"gcc"_s;
         const auto gxx = u"g++"_s;
-#else
-        const auto gcc = u"gcc-14"_s;
-        const auto gxx = u"g++-14"_s;
-#endif
         report(write, u"Configuring the release build."_s);
         checked({cmake, {u"-S"_s, root, u"-B"_s, build, u"-G"_s, u"Ninja"_s,
                           u"-DCMAKE_BUILD_TYPE=Release"_s, u"-DCMAKE_C_COMPILER="_s + gcc,
@@ -1088,24 +938,7 @@ QString buildRuntime(const Runtime& runtime, const Write& write)
     }
     report(write, u"Building the Kyty GPU core, runtime libraries and relinker."_s);
     checked({cmake, {u"--build"_s, build, u"--target"_s, u"kyty_gpu"_s, u"libs"_s, u"relinker"_s}, root, env}, write);
-    const auto targets = execute({cmake, {u"--build"_s, build, u"--target"_s, u"help"_s}, root, env}, {}, 60'000);
-    const auto targetLines = lines(targets.output);
-    if (targets.code == 0 && std::any_of(targetLines.cbegin(), targetLines.cend(), [](const QString& line) {
-            return line.section(u':', 0, 0).trimmed() == u"kyty_precache"_s;
-        })) {
-        report(write, u"Building the native shader cooker."_s);
-        checked({cmake, {u"--build"_s, build, u"--target"_s, u"kyty_precache"_s}, root, env}, write);
-        return build;
-    }
-#ifndef Q_OS_WIN
-    const auto script = join(root, u"tools/precache/build-precache"_s);
-    if (QFileInfo(script).isFile()) {
-        report(write, u"Building the native Linux cooker."_s);
-        checked({u"bash"_s, {script, build}, root, env}, write);
-        return build;
-    }
-#endif
-    report(write, u"No native precook target is available in this checkout. Select a compatible executable in Runtime setup."_s);
+    report(write, u"Build finished. Shader preparation builds its precook tool from this build."_s);
     return build;
 }
 

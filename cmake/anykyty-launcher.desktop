@@ -5,4 +5,5 @@ Comment=Manage AnyKyty titles and shader preparation
 Exec=anykyty-launcher
 Icon=anykyty-launcher
 Terminal=false
+StartupWMClass=anykyty-launcher
 Categories=Game;

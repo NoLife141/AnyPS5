@@ -84,3 +84,9 @@ QFrame#tableLine { background: #27272F; max-height: 1px; min-height: 1px; }
 QTableWidget { background: #111116; border: 0; gridline-color: #27272F;
   selection-background-color: #22222B; selection-color: #F4F4F5; }
 QHeaderView::section { background: #18181F; color: #A1A1AA; padding: 8px; border: 0; border-bottom: 1px solid #27272F; }
+QLabel#warning { color: #FBBF24; }
+QLabel#notice { color: #818CF8; font-weight: 600; }
+QTreeWidget#steps { background: #111116; border: 1px solid #27272F; border-radius: 5px; outline: 0;
+  selection-background-color: #22222B; selection-color: #F4F4F5; }
+QTreeWidget#steps::item { padding: 5px 4px; }
+QTreeWidget#steps::item:selected { background: #22222B; }

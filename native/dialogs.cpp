@@ -1,6 +1,8 @@
 #include "dialogs.hpp"
 
 #include "components.hpp"
+#include "launcher_version.hpp"
+#include "precook.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -163,6 +165,10 @@ std::optional<Game> editGameDialog(QWidget* parent, const Game* current, const Q
     auto* environment = lines(game.environment, "One NAME=value per line");
     auto* audit = new QCheckBox("Record a Vulkan compile audit when playing");
     audit->setChecked(game.audit);
+    auto* store = new PathField(game.precookStore, Kind::Folder);
+    store->line->setPlaceholderText("precook-store in the runtime folder");
+    auto* bundle = new PathField(game.effectBundle, Kind::File, "All files (*)");
+    bundle->line->setPlaceholderText("Optional. Without it, the graphics stages are built in game");
     advanced->addRow("Title ID", id);
     advanced->addRow("Content version", version);
     advanced->addRow("Module parent", modules);
@@ -171,6 +177,8 @@ std::optional<Game> editGameDialog(QWidget* parent, const Game* current, const Q
     advanced->addRow("Launch arguments", args);
     advanced->addRow("Environment", environment);
     advanced->addRow(audit);
+    advanced->addRow("Precook store", store);
+    advanced->addRow("Effect bundle", bundle);
 
     const auto refresh = [=] {
         const bool prepare = workflow->currentData().toBool();
@@ -262,6 +270,8 @@ std::optional<Game> editGameDialog(QWidget* parent, const Game* current, const Q
             game.relinkerArguments = relinkerArgs->toPlainText();
             game.environment = environment->toPlainText();
             game.audit = audit->isChecked();
+            game.precookStore = store->value();
+            game.effectBundle = bundle->value();
             validateGameEnvironment(game);
             dialog.accept();
         } catch (const std::exception& error) {
@@ -300,10 +310,15 @@ std::optional<bool> editLauncherDialog(QWidget* parent, const QString& profileDi
             QMessageBox::warning(&dialog, "Launcher profile", "Could not open the launcher profile folder.");
     });
     form->addRow("Launcher profile", profileRow);
-    auto* updates = new QCheckBox("Check for updates at startup");
+    auto* updates = new QCheckBox("Check for launcher updates at startup");
     updates->setObjectName("checkForUpdates");
     updates->setChecked(checkForUpdates);
     body->addWidget(updates);
+    body->addWidget(text(QString("Off unless you turn it on. When on, the launcher sends one HTTPS GET request for %1 at each start. "
+                                 "Its only headers are Accept: text/plain, Accept-Encoding, Accept-Language: en-US, "
+                                 "Cache-Control and Pragma: no-cache, and User-Agent: Mozilla/5.0. GitHub sees your IP address. "
+                                 "Nothing about your games, files or PC is sent, and the launcher sends nothing else over the network.")
+                             .arg(QString::fromLatin1(build::updateVersionUrl)), "muted", true));
     auto* buttons = controls(dialog);
     body->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -317,35 +332,140 @@ std::optional<Runtime> editRuntimeDialog(QWidget* parent, const Runtime& current
 {
     QDialog dialog(parent);
     dialog.setWindowTitle("Runtime setup");
-    dialog.resize(698, 440);
+    dialog.resize(698, 400);
     auto* body = new QVBoxLayout(&dialog);
     body->setContentsMargins(18, 16, 18, 15);
     body->addWidget(text("Runtime setup", "heading"));
-    body->addWidget(text("Choose an AnyKyty checkout or set paths to existing tools.", "muted", true));
+    body->addWidget(text("Choose your AnyKyty build folder. The launcher finds the source checkout, the relinker, the libraries "
+                         "and the precook tools from it. The other fields override what it finds.", "muted", true));
     auto* form = new QFormLayout;
     form->setVerticalSpacing(9);
     body->addLayout(form, 1);
-    auto* checkout = new PathField(current.checkout, Kind::Folder);
     auto* build = new PathField(current.buildDir, Kind::Folder);
+    auto* checkout = new PathField(current.checkout, Kind::Folder);
+    checkout->line->setPlaceholderText("found from the build folder");
     auto* relinker = new PathField(current.relinker);
+    relinker->line->setPlaceholderText("core/relinker/relinker in the build folder");
     auto* libraries = new PathField(current.libraries, Kind::Folder);
-    auto* cooker = new PathField(current.cooker);
+    libraries->line->setPlaceholderText("core/libs/libs in the build folder");
     auto* toolPaths = lines(current.toolPaths, "CMake, compiler or Ninja bin folders, one per line", 74);
-    form->addRow("Git checkout", checkout);
-    form->addRow("Build folder", build);
+    form->addRow("AnyKyty build folder", build);
+    form->addRow("Source checkout", checkout);
     form->addRow("Relinker", relinker);
     form->addRow("Runtime libraries", libraries);
-    form->addRow("Native precook tool", cooker);
-    form->addRow("Toolchain paths", toolPaths);
+    form->addRow("Tool paths", toolPaths);
     auto* buttons = controls(dialog);
     body->addWidget(buttons);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        const auto folder = build->value();
+        if (!folder.isEmpty() && !QFileInfo(QDir(folder).filePath("CMakeCache.txt")).isFile()) {
+            QMessageBox::warning(&dialog, "Runtime setup", "This folder has no CMakeCache.txt. Choose the folder you built AnyKyty in.");
+            return;
+        }
+        dialog.accept();
+    });
     if (dialog.exec() != QDialog::Accepted)
         return {};
-    const auto checkoutPath = checkout->value();
-    return Runtime{checkoutPath, build->value(), relinker->value(), libraries->value(),
-                   cooker->value(), toolPaths->toPlainText(),
-                   checkoutPath == pathText(current.checkout) ? current.upstreamBranch : branch};
+    auto checkoutPath = checkout->value();
+    if (checkoutPath.isEmpty())
+        checkoutPath = checkoutOfBuild(build->value());
+    Runtime result;
+    result.checkout = checkoutPath;
+    result.buildDir = build->value();
+    result.relinker = relinker->value();
+    result.libraries = libraries->value();
+    result.toolPaths = toolPaths->toPlainText();
+    result.upstreamBranch = checkoutPath == pathText(current.checkout) ? current.upstreamBranch : branch;
+    return result;
+}
+
+std::optional<FirstRun> firstRunDialog(QWidget* parent)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Welcome");
+    dialog.resize(640, 300);
+    auto* body = new QVBoxLayout(&dialog);
+    body->setContentsMargins(18, 16, 18, 15);
+    body->setSpacing(10);
+    body->addWidget(text("Set up AnyKyty", "heading"));
+    body->addWidget(text("Choose two folders. The launcher finds the rest: the source checkout and its tools from the build, "
+                         "the executable, the data folder and the title ID from the game.", "muted", true));
+    auto* form = new QFormLayout;
+    form->setVerticalSpacing(9);
+    body->addLayout(form);
+    auto* build = new PathField({}, Kind::Folder);
+    build->line->setPlaceholderText("the folder you built AnyKyty in");
+    auto* game = new PathField({}, Kind::Folder);
+    game->line->setPlaceholderText("the folder of the converted title");
+    form->addRow("AnyKyty build folder", build);
+    form->addRow("Game folder", game);
+    auto* found = text({}, "muted", true);
+    body->addWidget(found);
+    body->addStretch();
+    FirstRun result;
+    const auto detect = [&]() -> QString {
+        result = {};
+        QStringList lines;
+        const auto buildDir = build->value();
+        if (!buildDir.isEmpty()) {
+            result.runtime.buildDir = buildDir;
+            result.runtime.checkout = checkoutOfBuild(buildDir);
+            if (!QFileInfo(QDir(buildDir).filePath("CMakeCache.txt")).isFile())
+                return "The build folder has no CMakeCache.txt. Choose the folder you built AnyKyty in.";
+            if (result.runtime.checkout.isEmpty() || !QFileInfo(result.runtime.checkout).isDir())
+                return "The source checkout of this build was not found. Choose another build folder.";
+            lines.append("Source checkout  " + QDir::toNativeSeparators(result.runtime.checkout));
+            if (!QFileInfo(QDir(result.runtime.checkout).filePath("tools/precache/cache_store.py")).isFile())
+                lines.append("This checkout has no precook tools (tools/precache/cache_store.py): update it before preparing shaders.");
+        }
+        const auto folder = game->value();
+        if (!folder.isEmpty()) {
+            auto& entry = result.game;
+            entry.directory = folder;
+            entry.executable = findGameExecutable(folder);
+            if (entry.executable.isEmpty())
+                return "No converted executable was found in the game folder. Choose the folder that holds it.";
+            const auto app0 = QDir(folder).filePath("app0");
+            if (!QFileInfo(app0).isDir())
+                return "The game folder has no app0 data folder. Choose the folder you start the title from.";
+            const auto metadata = readMetadata(app0);
+            entry.name = metadata.name.isEmpty() ? QFileInfo(folder).fileName() : metadata.name;
+            entry.titleId = metadata.titleId;
+            entry.version = metadata.version;
+            entry.intel = cpuIsIntel();
+            lines.append("Executable  " + QFileInfo(entry.executable).fileName());
+            lines.append("Title  " + (entry.titleId.isEmpty() ? QString("unknown: enter it later in Edit game") : entry.titleId)
+                         + (entry.version.isEmpty() ? QString() : "  ·  version " + entry.version));
+        }
+        found->setText(lines.join("\n"));
+        return {};
+    };
+    for (auto* field : {build, game})
+        QObject::connect(field->line, &QLineEdit::editingFinished, &dialog, [&] {
+            const auto problem = detect();
+            if (!problem.isEmpty())
+                found->setText(problem);
+        });
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText("Continue");
+    buttons->button(QDialogButtonBox::Ok)->setObjectName("primary");
+    buttons->button(QDialogButtonBox::Cancel)->setText("Later");
+    body->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        if (build->value().isEmpty() || game->value().isEmpty()) {
+            QMessageBox::warning(&dialog, "Set up AnyKyty", "Choose both folders, or press Later.");
+            return;
+        }
+        if (const auto problem = detect(); !problem.isEmpty()) {
+            QMessageBox::warning(&dialog, "Set up AnyKyty", problem);
+            return;
+        }
+        dialog.accept();
+    });
+    if (dialog.exec() != QDialog::Accepted)
+        return {};
+    return result;
 }
 
 } // namespace launcher

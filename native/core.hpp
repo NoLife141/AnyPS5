@@ -40,6 +40,8 @@ struct Game
     QString arguments;
     QString relinkerArguments;
     QString environment;
+    QString precookStore;
+    QString effectBundle;
     bool audit = false;
 
     QString binary() const;
@@ -54,13 +56,12 @@ struct Runtime
     QString buildDir;
     QString relinker;
     QString libraries;
-    QString cooker;
     QString toolPaths;
     QString upstreamBranch = branch;
 
+    QString buildFolder() const;
     QString relinkerPath() const;
     QString librariesPath() const;
-    QString cookerPath() const;
     QProcessEnvironment environment() const;
     static Runtime fromJson(const QJsonObject& value);
     QJsonObject toJson() const;
@@ -124,13 +125,11 @@ using Write = std::function<void(const QString&)>;
 Metadata readMetadata(const QString& app0);
 QMap<QString, CacheFiles> cacheSummary(const Game& game);
 void validateGameEnvironment(const Game& game);
-QString cookPrerequisite(const Game& game, const Runtime& runtime);
+QProcessEnvironment gameEnvironment(const Game& game, const Runtime& runtime);
 Command launchCommand(const Game& game, const Runtime& runtime, const QString& mountedApp0 = {});
-Command cookCommand(const Game& game, const Runtime& runtime, int seconds = 3600, bool modulesOnly = false);
 
 void prepareGame(const Game& game, const Runtime& runtime, const Write& write = {}, const QString& mountedApp0 = {});
 void refreshLibraries(const Game& game, const Runtime& runtime, const Write& write = {});
-void importRecipes(const Game& game, const QString& source, const Write& write = {});
 Snapshot inspectCheckout(const Runtime& runtime, bool fetch = false, bool update = false, const Write& write = {});
 QString cloneCheckout(const QString& destination, const Write& write = {}, const QString& sourceBranch = branch);
 QString buildRuntime(const Runtime& runtime, const Write& write = {});

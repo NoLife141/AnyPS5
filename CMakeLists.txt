@@ -40,7 +40,10 @@ add_executable(anykyty-launcher WIN32
     native/main.cpp
     native/window.cpp
     native/jobs.cpp
-    native/telemetry.cpp
+    native/precook.cpp
+    native/runstate.cpp
+    native/follow.cpp
+    native/steps_view.cpp
     native/version_check.cpp
     native/dialogs.cpp
     native/core.cpp
@@ -50,8 +53,22 @@ add_executable(anykyty-launcher WIN32
 target_include_directories(anykyty-launcher PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(anykyty-launcher PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
 
-add_executable(anykyty-agent native/agent.cpp native/ipc.cpp)
+add_executable(anykyty-agent native/agent.cpp native/ipc.cpp native/precook.cpp native/runstate.cpp native/core.cpp)
+target_include_directories(anykyty-agent PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(anykyty-agent PRIVATE Qt6::Core Qt6::Network)
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_executable(precook_test tests/precook_test.cpp native/precook.cpp native/runstate.cpp native/follow.cpp native/core.cpp)
+    add_dependencies(precook_test anykyty-agent)
+    target_include_directories(precook_test PRIVATE native "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_link_libraries(precook_test PRIVATE Qt6::Core Qt6::Test)
+    add_test(NAME precook_test COMMAND precook_test)
+    set_tests_properties(precook_test PROPERTIES
+        ENVIRONMENT "PRECOOK_FAKE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_tool.py;PRECOOK_AGENT=$<TARGET_FILE:anykyty-agent>"
+        TIMEOUT 300)
+endif()
 
 if(MSVC)
     target_compile_options(anykyty-launcher PRIVATE /utf-8)
