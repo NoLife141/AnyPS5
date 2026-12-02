@@ -1054,15 +1054,30 @@ const char* CheckTableReach(GraphicContext& graphics, uint64_t address, bool at_
 			constexpr uint32_t TableStride = 32;
 			constexpr uint32_t DescriptorOffset = 4;
 			constexpr uint32_t TargetRecords = (256u << 20u) / sizeof(uint32_t) + 1u;
-			vsharp(header + DescriptorOffset, first, sizeof(uint32_t), TargetRecords);
+			const auto target = tables + 3 * block;
+			const auto control = tables + block;
+			const auto unmapped = Common::AlignUp(address + GuestBytes, block);
+			buffers.ForgetGuestMemory(target, block);
+			buffers.ForgetGuestMemory(control, block);
+			if (mirror->AnyRequested(target, block) || mirror->AnyRequested(control, block)) {
+				return "the finite record target or its control block was already requested";
+			}
 			module.info.info.dma_record_reach.clear();
 			module.info.info.dma_bounded = true;
 			module.info.info.dma_record_tables.push_back({0, TableStride, DescriptorOffset});
 			resources.buffers.push_back({.dwords = {static_cast<uint32_t>(header),
 			                                      static_cast<uint32_t>(header >> 32u) | (TableStride << 16u), 1u, 0u},
 			                             .dword_count = 4});
-			if (!renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}) || mirror->AnyRequested(tables + block, block)) {
-				return "a large finite table target expanded the dispatch outside its mapped range";
+			vsharp(header + DescriptorOffset, target, sizeof(uint32_t), UINT32_MAX);
+			BdaFullSyncCause cause {};
+			if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}, &cause) ||
+			    cause.reason != BdaFullSyncReason::RecordTableLimit) {
+				return "an unbounded record target did not require a full sync";
+			}
+			vsharp(header + DescriptorOffset, target, sizeof(uint32_t), TargetRecords);
+			if (!renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}) || !mirror->Requested(target, block) ||
+			    mirror->AnyRequested(control, block) || mirror->AnyRequested(unmapped, block)) {
+				return "a large finite record target did not request exactly its mapped, unimported blocks";
 			}
 		}
 		return nullptr;
