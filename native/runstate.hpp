@@ -50,6 +50,7 @@ struct RunStatus
     int current = -1;
     QList<RunStep> steps;
     RunProgress progress;
+    RunProgress resume;
     QString result;
     QString message;
     qint64 finishedAt = 0;

@@ -88,5 +88,18 @@ QLabel#warning { color: #FBBF24; }
 QLabel#notice { color: #818CF8; font-weight: 600; }
 QTreeWidget#steps { background: #111116; border: 1px solid #27272F; border-radius: 5px; outline: 0;
   selection-background-color: #22222B; selection-color: #F4F4F5; }
-QTreeWidget#steps::item { padding: 5px 4px; }
+QTreeWidget#steps::item { padding: 3px 4px; }
 QTreeWidget#steps::item:selected { background: #22222B; }
+QLabel#statusLine { font-size: 20px; font-weight: 650; }
+QLabel#phaseTitle { font-size: 15px; font-weight: 600; }
+QLabel#phaseTitle[tone="quiet"] { color: #A1A1AA; }
+QLabel#phaseNote { font-size: 13px; color: #A5B4FC; }
+QProgressBar#overall[tone="warning"]::chunk { background: #FBBF24; }
+QProgressBar#overall[tone="success"]::chunk { background: #34D399; }
+QProgressBar#overall[tone="error"]::chunk { background: #F87171; }
+QPushButton#toggle:checked { background: #22222B; color: #818CF8; border-color: #3F3F46; }
+QTabWidget#details::pane { background: #18181F; border: 1px solid #27272F; border-radius: 8px; top: -1px; }
+QTabWidget#details QTabBar::tab { background: transparent; color: #A1A1AA; border: 1px solid transparent; border-bottom: 0;
+  border-top-left-radius: 6px; border-top-right-radius: 6px; font-weight: 600; padding: 7px 16px; margin-right: 2px; }
+QTabWidget#details QTabBar::tab:selected { background: #18181F; color: #818CF8; border-color: #27272F; }
+QTabWidget#details QTabBar::tab:hover:!selected { color: #F4F4F5; }

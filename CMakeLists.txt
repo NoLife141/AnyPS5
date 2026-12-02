@@ -44,6 +44,7 @@ add_executable(anykyty-launcher WIN32
     native/runstate.cpp
     native/follow.cpp
     native/steps_view.cpp
+    native/shader_summary.cpp
     native/version_check.cpp
     native/dialogs.cpp
     native/core.cpp
@@ -60,11 +61,20 @@ target_link_libraries(anykyty-agent PRIVATE Qt6::Core Qt6::Network)
 include(CTest)
 if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS Test)
-    add_executable(precook_test tests/precook_test.cpp native/precook.cpp native/runstate.cpp native/follow.cpp native/core.cpp)
+    add_executable(precook_test tests/precook_test.cpp native/precook.cpp native/shader_summary.cpp native/runstate.cpp native/follow.cpp native/core.cpp)
     add_dependencies(precook_test anykyty-agent)
     target_include_directories(precook_test PRIVATE native "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(precook_test PRIVATE Qt6::Core Qt6::Test)
     add_test(NAME precook_test COMMAND precook_test)
+    add_executable(summary_test tests/summary_test.cpp native/shader_summary.cpp native/runstate.cpp)
+    target_include_directories(summary_test PRIVATE native)
+    target_link_libraries(summary_test PRIVATE Qt6::Core Qt6::Test)
+    add_test(NAME summary_test COMMAND summary_test)
+    add_executable(steps_view_test tests/steps_view_test.cpp native/steps_view.cpp native/shader_summary.cpp native/runstate.cpp native/precook.cpp native/core.cpp native/resources.qrc)
+    target_include_directories(steps_view_test PRIVATE native "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_link_libraries(steps_view_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+    add_test(NAME steps_view_test COMMAND steps_view_test)
+    set_tests_properties(steps_view_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     set_tests_properties(precook_test PROPERTIES
         ENVIRONMENT "PRECOOK_FAKE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_tool.py;PRECOOK_AGENT=$<TARGET_FILE:anykyty-agent>"
         TIMEOUT 300)

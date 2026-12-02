@@ -104,13 +104,14 @@ QJsonObject RunStatus::toJson() const
     }
     QJsonObject progressRow{{u"done"_s, progress.done}, {u"total"_s, progress.total}, {u"unit"_s, progress.unit}};
     progressRow.insert(u"eta_seconds"_s, progress.etaSeconds >= 0 ? QJsonValue(progress.etaSeconds) : QJsonValue());
+    const auto resumeRow = resume.valid() ? QJsonValue(QJsonObject{{u"done"_s, resume.done}, {u"total"_s, resume.total}}) : QJsonValue();
     QJsonObject outcome;
     if (!result.isEmpty())
         outcome = QJsonObject{{u"state"_s, result}, {u"message"_s, message}, {u"ended_at"_s, finishedAt}};
     return {{u"schema"_s, schema}, {u"stem"_s, stem}, {u"stamp"_s, stamp}, {u"store"_s, store}, {u"game"_s, game},
             {u"title"_s, title}, {u"version"_s, version}, {u"runner"_s, runner}, {u"pid"_s, pid},
             {u"started_at"_s, startedAt}, {u"updated_at"_s, updatedAt}, {u"cpu_only"_s, cpuOnly}, {u"current"_s, current + 1},
-            {u"total_ms"_s, totalMs()}, {u"steps"_s, rows}, {u"progress"_s, progressRow}, {u"result"_s, outcome}};
+            {u"total_ms"_s, totalMs()}, {u"steps"_s, rows}, {u"progress"_s, progressRow}, {u"resume_progress"_s, resumeRow}, {u"result"_s, outcome}};
 }
 
 RunStatus RunStatus::fromJson(const QJsonObject& value)
@@ -147,6 +148,9 @@ RunStatus RunStatus::fromJson(const QJsonObject& value)
     status.progress.total = progress.value(u"total"_s).toInteger();
     status.progress.unit = progress.value(u"unit"_s).toString();
     status.progress.etaSeconds = progress.value(u"eta_seconds"_s).isNull() ? -1 : progress.value(u"eta_seconds"_s).toInteger(-1);
+    const auto resume = value.value(u"resume_progress"_s).toObject();
+    status.resume.done = resume.value(u"done"_s).toInteger();
+    status.resume.total = resume.value(u"total"_s).toInteger();
     const auto outcome = value.value(u"result"_s).toObject();
     status.result = outcome.value(u"state"_s).toString();
     status.message = outcome.value(u"message"_s).toString();

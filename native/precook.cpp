@@ -556,6 +556,9 @@ void Precook::load()
         step.detail = name == u"running"_s ? u"Interrupted: Prepare shaders resumes here."_s : row.value(u"detail"_s).toString();
         step.elapsedMs = row.value(u"elapsed_ms"_s).toInteger();
     }
+    const auto resume = state_.value(u"resume_progress"_s).toObject();
+    resumeStamp_ = resume.value(u"stamp"_s).toString();
+    resume_ = {resume.value(u"done"_s).toInteger(), resume.value(u"total"_s).toInteger(), u"modules and pipelines"_s, -1};
 }
 
 void Precook::save()
@@ -619,6 +622,8 @@ RunStatus Precook::status() const
         run.steps.append(row);
     }
     run.progress = progress_;
+    if (resume_.valid() && resumeStamp_ == stamp_ && steps_[4].state != StepState::Done && steps_[4].state != StepState::Skipped)
+        run.resume = resume_;
     if (!active_ && !outcome_.isEmpty()) {
         run.result = outcome_;
         run.message = outcomeMessage_;
@@ -693,6 +698,15 @@ bool Precook::takeProgress(const QString& row)
         eta = (total - done) * span / (done - previous.second);
     progress_ = {done, total, u"modules and pipelines"_s, eta};
     return true;
+}
+
+void Precook::keepProgress(int index)
+{
+    if (index != 4 || !progress_.valid())
+        return;
+    resume_ = {progress_.done, progress_.total, progress_.unit, -1};
+    resumeStamp_ = stamp_;
+    state_.insert(u"resume_progress"_s, QJsonObject{{u"stamp"_s, stamp_}, {u"done"_s, resume_.done}, {u"total"_s, resume_.total}});
 }
 
 void Precook::reset(bool session)
@@ -776,6 +790,10 @@ void Precook::tick()
 {
     if (current_ >= 0 && steps_[current_].state == StepState::Running)
         steps_[current_].elapsedMs = stepBase_ + stepClock_.elapsed();
+    if (current_ == 4 && progress_.valid()) {
+        resume_ = {progress_.done, progress_.total, progress_.unit, -1};
+        resumeStamp_ = stamp_;
+    }
     writeRun();
     if (changed)
         changed();
@@ -857,6 +875,11 @@ void Precook::complete(int index, StepState state, const QString& detail)
     step.elapsedMs = stepBase_ + stepClock_.elapsed();
     step.state = state;
     step.detail = detail;
+    if (index == 4) {
+        resume_ = {};
+        resumeStamp_.clear();
+        state_.remove(u"resume_progress"_s);
+    }
     publish(index, u"== %1 (%2): %3"_s.arg(stateName(state), duration(step.elapsedMs), detail));
     save();
     if (changed)
@@ -877,6 +900,7 @@ void Precook::complete(int index, StepState state, const QString& detail)
 
 void Precook::fail(int index, const QString& message)
 {
+    keepProgress(index);
     auto& step = steps_[index];
     step.elapsedMs = stepBase_ + stepClock_.elapsed();
     step.state = StepState::Failed;
@@ -889,6 +913,7 @@ void Precook::fail(int index, const QString& message)
 
 void Precook::pause(int index, const QString& message)
 {
+    keepProgress(index);
     auto& step = steps_[index];
     if (step.state == StepState::Running)
         step.elapsedMs = stepBase_ + stepClock_.elapsed();

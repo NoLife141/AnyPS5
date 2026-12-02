@@ -1,5 +1,6 @@
 #include "follow.hpp"
 #include "precook.hpp"
+#include "shader_summary.hpp"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -468,6 +469,7 @@ private slots:
             runner.start();
             QVERIFY(waitFor([&] { return QFileInfo::exists(QDir(state_).filePath("cooking")); }));
             QCOMPARE(runner.current(), 4);
+            QVERIFY(waitFor([&] { return runner.status().progress.done >= 6; }));
             runner.stop();
             QVERIFY(waitFor([&] { return done; }));
             QVERIFY(!ok);
@@ -475,17 +477,39 @@ private slots:
             QCOMPARE(runner.steps()[4].state, StepState::Pending);
             QVERIFY(runner.steps()[4].detail.contains("resumes"));
             QCOMPARE(runner.steps()[5].state, StepState::Pending);
+            RunStatus written;
+            QVERIFY(readStatus(statusPath(runner.stem()), &written));
+            QVERIFY(written.resume.valid());
+            const auto log = readFile(QDir(s.store).filePath("work-0x00000000000abcde/precache.log"));
+            QVERIFY(log.contains("precook-progress "));
+            QVERIFY(!withoutProgress(log).contains("precook-progress"));
+            QVERIFY(withoutProgress(log).contains("kyty_precache: "));
         }
         QFile::remove(QDir(state_).filePath("slow"));
         QFile::remove(QDir(state_).filePath("calls.jsonl"));
         Precook resumed(s);
         QCOMPARE(resumed.steps()[4].state, StepState::Pending);
+        const auto paused = resumed.status();
+        QVERIFY(paused.resume.valid());
+        QVERIFY(paused.resume.done >= 6);
+        QCOMPARE(paused.resume.total, qint64(360));
+        SummaryInput input;
+        input.run = paused;
+        const auto summary = summarize(input);
+        QCOMPARE(summary.mode, ShaderMode::Paused);
+        QCOMPARE(summary.action, ShaderAction::Resume);
+        QVERIFY(summary.percent > 21);
+        QCOMPARE(summary.headline, QString("Paused at %1 %. Resume continues where it stopped.").arg(summary.percent));
+        QCOMPARE(summary.phases[2].state, PhaseState::Paused);
+        QVERIFY(summary.phases[2].detail.startsWith("Paused at "));
         bool ok = false;
         resumed.start();
         QVERIFY(runToEnd(resumed, &ok));
         QVERIFY(ok);
         QCOMPARE(resumed.steps()[4].state, StepState::Done);
         QCOMPARE(resumed.steps()[2].state, StepState::Skipped);
+        QVERIFY(!resumed.status().resume.valid());
+        QVERIFY(!Precook(s).status().resume.valid());
         QCOMPARE(calls(state_, "kyty_precache").size(), 1);
         for (const auto& call : calls(state_, "cache_store.py"))
             QVERIFY(!(argv(call).value(4) == "prepare" && argv(call).value(5).contains("work-")));

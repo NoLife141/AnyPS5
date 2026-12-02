@@ -22,7 +22,7 @@ AnyKyty takes a PS5 game you dumped yourself and turns it into a program your PC
 
 <p><img src="docs/images/launcher-library.png" alt="AnyKyty Launcher library with a fake title" width="680"></p>
 
-<p><img src="docs/images/launcher-shaders.png" alt="Shader preparation: the nine precook steps with their state, time and live log" width="680"></p>
+<p><img src="docs/images/launcher-shaders.png" alt="Shader preparation: one progress bar and four plain phases while the shaders compile" width="680"></p>
 
 ## Build and run
 
@@ -54,7 +54,25 @@ Everything else has a default that Runtime setup and Edit game can change. The l
 
 ## Shader preparation
 
-The Shaders page runs the precook of [docs/user/PRECOOK.md](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/PRECOOK.md) as nine visible steps. **Prepare shaders** runs them in order. The list shows each step's state (pending, running, done, failed or skipped), its time, and what it found; the log under it follows the running step, and a click on a step shows that step's log. The total is at the top of the list.
+The Shaders page runs the precook of [docs/user/PRECOOK.md](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/PRECOOK.md). By default it shows what a player needs, and nothing technical:
+
+- one status line and one progress bar for the whole job, for example "Preparing shaders · 87 %", "About 10 min left" and "Started at 19:10 · 33 min so far". The bar weighs each step by its usual share of the time (compiling is about three quarters of it), so it moves steadily; when it is done, "Ready. The game will start with no shader compilation.";
+- four phases, each with its state (done, working, waiting, paused or failed) and one line in plain words: **Getting ready**, **Finding the game's shaders** ("16 040 shaders found"), **Compiling them for your graphics card** ("26 339 of 29 964") and **Checking in game** ("Play once: the launcher checks that nothing compiles", then "No compilation in game" or how many shaders still compiled). A driver crash that was recovered shows as a note under the compiling phase, for example "1 shader skipped after a driver crash";
+- one main button that follows the situation: **Prepare shaders**, **Pause**, **Resume**, **Try again** or **Play**. A pause is never lost: Resume continues where it stopped, and the page says "Paused at 64 %".
+
+<p><img src="docs/images/launcher-shaders-done.png" alt="Shader preparation finished: Ready, with Play as the main button" width="680"></p>
+
+**Show details** opens the advanced view, and the launcher remembers the choice. The status card stays at the top, the four phases give way to one panel with three tabs, and **Open store** and **Options** join the main button:
+
+- **Steps**: the nine steps of the precook, each with its state (pending, running, done, failed or skipped), its time and what it found, with the count and the time left of the compile step. A click on a step picks its log; a double-click opens it;
+- **Log**: the log of the running step, or of the step picked. It leaves out the `precook-progress` lines, which feed the progress bar and stay in the log file; **Copy log** and **Open log file** give the full text;
+- **Info**: the stem, the stamp, the store, the game folder and the effect bundle, and for a run started elsewhere, its pid.
+
+The page never scrolls, from its default size down to a 1024 × 700 window, in the simple view as in the advanced one. Long texts end with "…" and show in full in a tooltip, and the log, which wraps its lines, is the only part that scrolls, inside itself.
+
+<p><img src="docs/images/launcher-shaders-advanced.png" alt="The advanced view: the status card and the Steps tab with the nine steps, with fake data" width="680"></p>
+
+<p><img src="docs/images/launcher-shaders-advanced-1024.png" alt="The same advanced view in a 1024 by 700 window, with no scrollbar" width="580"></p>
 
 | Step | What the launcher runs | Skipped when |
 |---|---|---|
@@ -70,23 +88,23 @@ The Shaders page runs the precook of [docs/user/PRECOOK.md](https://github.com/s
 
 The store is `precook-store` in the game folder unless Edit game names another folder (step 5 needs up to 100 GB). The effect bundle is optional: name it in Edit game if the title has one. Without it, step 3 runs without `--graphics-bundle` and the graphics stages are built in game. When the game's `app0` is a folder of links into another folder, the scan reads that folder, because the inventory skips links.
 
-- **Stop** stops the running step. During step 5 it sends one SIGTERM to `kyty_precache`, which finishes the compilations in flight, saves, and exits; never kill it harder. **Prepare shaders** then skips what is done and step 5 resumes where it stopped. A run that reaches its time limit (exit 124) resumes the same way.
+- **Pause** stops the running step. During step 5 it sends one SIGTERM to `kyty_precache`, which finishes the compilations in flight, saves, and exits; never kill it harder. **Resume** then skips what is done and step 5 resumes where it stopped. A run that reaches its time limit (exit 124) resumes the same way. The last count of step 5 is kept in the store, so the paused page still shows how far it got.
 - A driver crash is recovered without help: step 6 refuses the shader that `crash_gdb.py` named and step 5 resumes. Without `gdb` the crash cannot name the shader, and the step fails with what to do next.
-- **Options → CPU steps only** runs steps 1 to 4, which need no GPU.
-- After step 8, **Play** starts the title with the precook's driver cache settings and `KYTY_RT_STATS=0`, without `DISPLAY` in a Wayland session. The first session runs with the compile audit on. When the title exits, the launcher merges the session into the store (`cache_store.py merge`, with `--recover` after a crash) and step 9 reports the pipeline compilations and the shader translations that happened in game. Without Wayland the title keeps `DISPLAY`, so it does not share the driver cache written by the precook; the step says so.
+- **Options → CPU steps only** (advanced view) runs steps 1 to 4, which need no GPU. **Options → Prepare shaders again** runs the steps once more when the page already says Ready, for example after a new AnyKyty build.
+- After step 8, **Play** (the main button, or the Library page) starts the title with the precook's driver cache settings and `KYTY_RT_STATS=0`, without `DISPLAY` in a Wayland session. The first session runs with the compile audit on. When the title exits, the launcher merges the session into the store (`cache_store.py merge`, with `--recover` after a crash) and step 9 reports the pipeline compilations and the shader translations that happened in game. Without Wayland the title keeps `DISPLAY`, so it does not share the driver cache written by the precook; the step says so.
 - The steps run on Linux. On Windows the page says so; use `tools/precache/precook_gui.py` there.
 
 ## Follow a precook started elsewhere
 
 Every precook, whether the **Prepare shaders** button or `anykyty-agent cook` starts it, runs the same step runner and records itself in `$XDG_STATE_HOME/anykyty/precook/` (default `~/.local/state/anykyty/precook/`; `%LOCALAPPDATA%\AnyKyty\precook` on Windows):
 
-- `<stem>.json` is rewritten atomically (temporary file, then rename) at every change and at least every 2 seconds. It holds the schema version, the stem, the stamp, the store, the pid, `started_at` and `updated_at` (milliseconds since the epoch), the nine steps (state, start, end, detail, path of the log), the progress (`done`, `total`, `unit`, `eta_seconds`, read from the `precook-progress` lines of `kyty_precache`; null when the tool gives none) and, once it ended, the result (`finished`, `failed` or `stopped`, with a message).
+- `<stem>.json` is rewritten atomically (temporary file, then rename) at every change and at least every 2 seconds. It holds the schema version, the stem, the stamp, the store, the pid, `started_at` and `updated_at` (milliseconds since the epoch), the nine steps (state, start, end, detail, path of the log), the progress (`done`, `total`, `unit`, `eta_seconds`, read from the `precook-progress` lines of `kyty_precache`; null when the tool gives none), `resume_progress` (`done` and `total` of the last step 5 count, kept while step 5 is not finished, so a paused run can show how far it got; null otherwise) and, once it ended, the result (`finished`, `failed` or `stopped`, with a message).
 - `<stem>.logs/<n>-<step>.log` is the log of each step, a plain file you can `tail -f`.
 - `<stem>.lock` keeps one run per stem. A second run is refused with the pid of the first, from the button as from the CLI.
 
-The launcher watches that folder. A run is **active** when its pid is alive and `updated_at` is under 10 seconds old. The Shaders page then shows it live, with the same step list, log, progress and total, and "Started outside the launcher (pid N)". **Prepare shaders** stays off while it runs. **Stop** sends SIGTERM to that pid: the runner stops at a clean point (during step 5, `kyty_precache` finishes its compilations and saves), and the next run resumes. A run started by another launcher window can only be stopped from that window. A run whose pid died without an end shows "Interrupted at step n", and **Prepare shaders** resumes it. A run whose title is not in the library still shows, named by its stem, follow only.
+The launcher watches that folder. A run is **active** when its pid is alive and `updated_at` is under 10 seconds old. The Shaders page then shows it live, like a run started from its own button, with one quiet line saying where it comes from ("Started from a terminal" for `anykyty-agent cook`). The advanced view adds the steps, the log and "Started outside the launcher (pid N)". **Prepare shaders** stays off while it runs. **Pause** sends SIGTERM to that pid: the runner stops at a clean point (during step 5, `kyty_precache` finishes its compilations and saves), and **Resume** continues it later. A run started by another launcher window can only be paused from that window. A run whose pid died without an end shows as paused (the advanced view says "Interrupted at step n"), and **Resume** continues it. A run whose title is not in the library still shows, as "A game that is not in your library" (the advanced view names its stem), follow only.
 
-<p align="center"><img src="docs/images/launcher-follow.png" alt="The Shaders page following a precook started by anykyty-agent, with fake data" width="860"></p>
+<p align="center"><img src="docs/images/launcher-follow.png" alt="The Shaders page following a precook started from a terminal by anykyty-agent, with fake data" width="680"></p>
 
 ## Agent commands
 
@@ -108,7 +126,7 @@ The launcher watches that folder. A run is **active** when its pid is alive and 
 ./anykyty-agent launcher-status
 ```
 
-`cook` reads nothing from the launcher's saved settings except the game you name with `GAME_ID`; every path can be given on the command line, and an option overrides the library. Without `GAME_ID`, `--build` and `--game` are enough: the checkout, the executable, the data folder (`app0` in the game folder), the title ID and the version are found as in the launcher, and the store is `precook-store` in the game folder. `cook` prints each step when it starts and when it ends, with its time and result, and the log of the running step unless `--no-log`. Exit codes: 0 done, 1 failed, 2 wrong usage, 3 stopped (run it again to resume), 4 another run of the same title is active. SIGTERM and SIGINT stop it at a clean point like **Stop** does; send them once.
+`cook` reads nothing from the launcher's saved settings except the game you name with `GAME_ID`; every path can be given on the command line, and an option overrides the library. Without `GAME_ID`, `--build` and `--game` are enough: the checkout, the executable, the data folder (`app0` in the game folder), the title ID and the version are found as in the launcher, and the store is `precook-store` in the game folder. `cook` prints each step when it starts and when it ends, with its time and result, and the log of the running step unless `--no-log`. Exit codes: 0 done, 1 failed, 2 wrong usage, 3 stopped (run it again to resume), 4 another run of the same title is active. SIGTERM and SIGINT stop it at a clean point like **Pause** does; send them once.
 
 ## Network and privacy
 

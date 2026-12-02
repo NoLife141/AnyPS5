@@ -134,6 +134,7 @@ private:
     void writeLog(int index, const QString& text);
     void restartLog(int index);
     bool takeProgress(const QString& row);
+    void keepProgress(int index);
     void reset(bool session);
     void enter(int index);
     void complete(int index, StepState state, const QString& detail);
@@ -186,6 +187,8 @@ private:
     bool collected_ = false;
     RunLock lock_;
     RunProgress progress_;
+    RunProgress resume_;
+    QString resumeStamp_;
     QList<QPair<qint64, qint64>> samples_;
     QString outcome_;
     QString outcomeMessage_;
