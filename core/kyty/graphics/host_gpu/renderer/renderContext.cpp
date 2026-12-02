@@ -1064,11 +1064,22 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		};
 		for (const auto& window: program.info.dma_windows) {
 			uint64_t base = 0;
-			if (!base_of(window.base_register, base)) {
+			if (window.flattened_srt) {
+				const auto& resources = *stage->resources;
+				const auto slot = uint64_t {window.base_register};
+				if (program.bindings.table_block_dwords != 0 || resources.flattened_srt_gpu_patched ||
+				    !resources.gpu_flat_loads.empty() ||
+				    slot + 1 >= resources.flattened_srt.size()) {
+					return failed(BdaFullSyncReason::RecordReachUnproven);
+				}
+				base = resources.flattened_srt[slot] | (uint64_t {resources.flattened_srt[slot + 1]} << 32u);
+			} else if (!base_of(window.base_register, base)) {
 				return failed(BdaFullSyncReason::MissingUserData);
 			}
 			const auto before = static_cast<uint64_t>(-window.first) + (bind_spans ? 8u : 4u);
-			if (bind_spans && (base < before || base > UINT64_MAX - window.last)) return false;
+			if ((bind_spans || window.flattened_srt) && (base < before || base > UINT64_MAX - window.last)) {
+				return failed(BdaFullSyncReason::RecordReachUnproven);
+			}
 			const auto start  = base > before ? base - before : 0;
 			add(start, std::min(base, UINT64_MAX - window.last) + window.last - start);
 		}

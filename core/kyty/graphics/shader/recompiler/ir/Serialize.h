@@ -202,7 +202,7 @@ void Io(Stream& io, Object& object) {
 KYTY_IO_FIELDS(SampledResourcePair, a, b, c)
 KYTY_IO_FIELDS(StageInput, a, b, c, d, e)
 KYTY_IO_FIELDS(StageOutput, a, b, c, d)
-KYTY_IO_FIELDS(ShaderInfo::DmaWindow, a, b, c)
+KYTY_IO_FIELDS(ShaderInfo::DmaWindow, a, b, c, d)
 KYTY_IO_FIELDS(ShaderInfo::DmaDescriptorTable, a, b, c)
 KYTY_IO_FIELDS(ShaderInfo::DmaRecordTable, a, b, c)
 KYTY_IO_FIELDS(ShaderInfo::IndexedBufferRead, a, b, c, d)

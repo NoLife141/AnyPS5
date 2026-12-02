@@ -1240,6 +1240,16 @@ const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 	};
 	const auto verify = [&]() -> const char* {
 		if (!reads(first)) return "the first dispatch did not read both sides of its DMA window";
+		resources.flattened_srt = std::move(resources.user_data);
+		resources.user_data.clear();
+		module.info.info.dma_windows.front().flattened_srt = true;
+		if (!reads(first)) return "the flattened resource table did not supply its DMA window";
+		resources.gpu_flat_loads.push_back({.address = first, .slot = 0, .count = 2});
+		if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1})) return "a GPU-supplied pointer used stale CPU table values";
+		resources.gpu_flat_loads.clear();
+		resources.flattened_srt_gpu_patched = true;
+		if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1})) return "a copied GPU pointer used stale CPU table values";
+		resources.flattened_srt_gpu_patched = false;
 		const auto unknown = boundary + block;
 		if (mirror->Requested(unknown, 8)) return "a bounded dispatch requested an unrelated block";
 		module.info.info.dma_bounded = false;
