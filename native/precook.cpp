@@ -682,7 +682,11 @@ bool Precook::takeProgress(const QString& row)
         total += pair.at(1).toInteger();
     }
     const auto second = value.value(u"seconds"_s).toInteger();
-    total = std::max(total, done);
+    const auto pending = std::max<qint64>(0, value.value(u"queued"_s).toInteger()) + std::max<qint64>(0, value.value(u"running"_s).toInteger());
+    const auto remaining = std::max<qint64>(0, total - done) + pending;
+    known_ = std::max(known_, std::max(total, done) + pending);
+    total = known_;
+    done = known_ - remaining;
     samples_.append({second, done});
     while (samples_.size() > 1 && samples_[1].first <= second - 1800)
         samples_.removeFirst();
@@ -784,6 +788,7 @@ void Precook::claim()
     outcomeMessage_.clear();
     progress_ = {};
     samples_.clear();
+    known_ = 0;
 }
 
 void Precook::tick()
@@ -851,6 +856,7 @@ void Precook::enter(int index)
     stepClock_.start();
     progress_ = {};
     samples_.clear();
+    known_ = 0;
     restartLog(index);
     publish(index, u"== Step %1/9: %2"_s.arg(index + 1).arg(step.title));
     save();

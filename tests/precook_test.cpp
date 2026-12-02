@@ -441,6 +441,28 @@ private slots:
         QCOMPARE(prepares, 1);
     }
 
+    void progressCountsQueuedWork()
+    {
+        PrecookSetup s;
+        Precook runner(s);
+        const auto row = [](int second, int done, int total, int queued, int running) {
+            return QString("precook-progress {\"seconds\":%1,\"compute\":[%2,%3],\"graphics\":[0,0],\"pipelines\":[0,0],\"queued\":%4,\"running\":%5}")
+                .arg(second).arg(done).arg(total).arg(queued).arg(running);
+        };
+        QVERIFY(runner.takeProgress(row(0, 10, 100, 0, 0)));
+        QCOMPARE(runner.status().progress.done, qint64(10));
+        QCOMPARE(runner.status().progress.total, qint64(100));
+        QVERIFY(runner.takeProgress(row(60, 100, 100, 40, 10)));
+        QCOMPARE(runner.status().progress.total, qint64(150));
+        QCOMPARE(runner.status().progress.done, qint64(100));
+        QVERIFY(runner.takeProgress(row(120, 100, 100, 20, 5)));
+        QCOMPARE(runner.status().progress.total, qint64(150));
+        QCOMPARE(runner.status().progress.done, qint64(125));
+        QVERIFY(runner.status().progress.etaSeconds > 0);
+        QVERIFY(runner.takeProgress(row(180, 100, 100, 0, 0)));
+        QCOMPARE(runner.status().progress.done, runner.status().progress.total);
+    }
+
     void crashWithoutShaderFails()
     {
         clearState();
@@ -492,7 +514,7 @@ private slots:
         const auto paused = resumed.status();
         QVERIFY(paused.resume.valid());
         QVERIFY(paused.resume.done >= 6);
-        QCOMPARE(paused.resume.total, qint64(360));
+        QCOMPARE(paused.resume.total, qint64(364));
         SummaryInput input;
         input.run = paused;
         const auto summary = summarize(input);

@@ -118,6 +118,7 @@ public:
     QProcessEnvironment playEnvironment(const QProcessEnvironment& base) const;
     bool auditPending() const;
     QString playStamp() const;
+    bool takeProgress(const QString& row);
 
     std::function<void()> changed;
     std::function<void(int, const QString&)> line;
@@ -133,7 +134,6 @@ private:
     void writeRun() const;
     void writeLog(int index, const QString& text);
     void restartLog(int index);
-    bool takeProgress(const QString& row);
     void keepProgress(int index);
     void reset(bool session);
     void enter(int index);
@@ -190,6 +190,7 @@ private:
     RunProgress resume_;
     QString resumeStamp_;
     QList<QPair<qint64, qint64>> samples_;
+    qint64 known_ = 0;
     QString outcome_;
     QString outcomeMessage_;
     qint64 startedAt_ = 0;
