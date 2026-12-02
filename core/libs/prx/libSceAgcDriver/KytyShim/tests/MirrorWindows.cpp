@@ -1252,6 +1252,12 @@ const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 		resources.flattened_srt_gpu_patched = false;
 		const auto unknown = boundary + block;
 		if (mirror->Requested(unknown, 8)) return "a bounded dispatch requested an unrelated block";
+		if (imported(unknown)) {
+			module.info.info.dma_windows.front().last = uint64_t {1} << 32u;
+			if (!prepare() || mirror->Requested(unknown, 8)) {
+				return "a wide flattened dispatch window forced an imported block into the mirror";
+			}
+		}
 		module.info.info.dma_bounded = false;
 		module.info.info.dma_windows.clear();
 		const auto added = boundary + 2 * block;

@@ -4939,7 +4939,6 @@ private:
 		const bool write = AddressOpcodeInfoOf(inst.GetOpcode()).access == AddressAccess::Write;
 		auto& windows = write ? m_write_windows : m_info.dma_windows;
 		constexpr uint64_t MaxAccessBytes = 16;
-		constexpr uint64_t MaxWindowBytes = 16u << 20u;
 		const auto* handle = inst.Arg(0).Resolve().TryInstruction();
 		uint32_t reg = 0;
 		bool flattened_srt = false;
@@ -4967,7 +4966,7 @@ private:
 			return false;
 		}
 		const auto bits = PossibleU32Bits(inst.Arg(1));
-		if (!flattened_srt && bits >= MaxWindowBytes) {
+		if (!flattened_srt && bits >= ShaderInfo::DmaWindow::MaxDirectBytes) {
 			if (!write) NoteUnbounded();
 			return false;
 		}

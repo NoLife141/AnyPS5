@@ -318,6 +318,11 @@ void SelfSizedHeaderWords() {
 	Check(resources[0].flattened_srt[0] == RecordedLeaves + 1u, "the GPU copy reads the count the earlier pass wrote");
 	Check(WalkMarks(resources[0].flattened_srt[0], entries) == 0u,
 	      "with the count of the dispatch time no lane reaches the loop guard");
+	resources[0].flattened_srt_gpu_patched = true;
+	log.RefreshFlatLoads(resources, false, &program);
+	Check(!resources[0].flattened_srt_gpu_patched && resources[0].gpu_flat_loads.empty() &&
+	          resources[0].flattened_srt[0] == blob.header[0x60 / 4],
+	      "refreshing the table on the CPU restores the known pointer words");
 }
 
 struct RecordingHeap final: IR::ImageHeapSource {

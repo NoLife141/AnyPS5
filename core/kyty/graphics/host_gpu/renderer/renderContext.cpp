@@ -1077,6 +1077,10 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 				return failed(BdaFullSyncReason::MissingUserData);
 			}
 			const auto before = static_cast<uint64_t>(-window.first) + (bind_spans ? 8u : 4u);
+			if (bind_spans && window.flattened_srt &&
+			    (window.last > window.MaxDirectBytes || before > window.MaxDirectBytes - window.last)) {
+				return false;
+			}
 			if ((bind_spans || window.flattened_srt) && (base < before || base > UINT64_MAX - window.last)) {
 				return failed(BdaFullSyncReason::RecordReachUnproven);
 			}
