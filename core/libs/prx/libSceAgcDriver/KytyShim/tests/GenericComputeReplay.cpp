@@ -511,6 +511,7 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
 }
 
 int warmupRelease(const std::filesystem::path& tool, const std::filesystem::path& root) {
+    setVariable("KYTY_PIPELINE_RESTORE_ON_DEMAND", "0");
     setVariable("KYTY_PIPELINE_MANIFEST", "0");
     setVariable("KYTY_RECORD_PIPELINE_MANIFEST", "0");
     setVariable("ANYPS5_NO_SHADER_CACHE", "0");
