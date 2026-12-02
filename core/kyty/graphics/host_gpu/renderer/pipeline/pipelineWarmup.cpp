@@ -145,6 +145,18 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 		m_store.Open(store_path, header, kept);
 		if (kept > 0) m_store.SeedSeenPrograms(RestoredProgramKeys());
 	}
+#if defined(ANYPS5_KYTY)
+	const char* on_demand = std::getenv("KYTY_PIPELINE_RESTORE_ON_DEMAND");
+	if (on_demand != nullptr && std::string_view(on_demand) == "1" && !Config::PipelineManifestEnabled() &&
+	    !m_graphics.precache_rebuild_vulkan) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: restored {} shader-store bytes for on-demand pipelines, deferred {} graphics layouts\n",
+		    kept, m_graphics_pipelines.size() + m_native_graphics_pipelines.size()));
+		m_graphics_pipelines.clear();
+		m_native_graphics_pipelines.clear();
+		return;
+	}
+#endif
 	WarmUpNativePipelines();
 	const auto modules = MapModules();
 #if defined(ANYPS5_KYTY)
