@@ -866,6 +866,7 @@ bool RenderContext::SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* 
 }
 
 static bool RecordSourceDisjoint(const ShaderStageRuntime& stage, uint64_t first, uint64_t bytes) {
+	if (LibKernel::Memory::SoleBackingStamp(first, bytes, nullptr) != LibKernel::Memory::BackingShare::Sole) return false;
 	const auto& program = stage.module->info;
 	if (program.has_address_writes || std::ranges::any_of(program.info.images, [](const auto& image) {
 		    return image.written || image.atomic;
@@ -881,9 +882,7 @@ static bool RecordSourceDisjoint(const ShaderStageRuntime& stage, uint64_t first
 		if (output.NumRecords() == UINT32_MAX || size > (uint64_t {256} << 20u)) return false;
 		const auto begin = Common::AlignDown(output.Base48(), uint64_t {256});
 		const auto covered = Common::AlignUp(output.Base48() + size, uint64_t {256}) - begin;
-		const auto table = reinterpret_cast<uintptr_t>(LibKernel::Memory::FindBackingPointer(first, bytes));
-		const auto dest = reinterpret_cast<uintptr_t>(LibKernel::Memory::FindBackingPointer(begin, covered));
-		if (!table || !dest || (table < dest + covered && dest < table + bytes)) return false;
+		if (first < begin + covered && begin < first + bytes) return false;
 	}
 	return true;
 }

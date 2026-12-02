@@ -1085,16 +1085,15 @@ const char* CheckTableReach(GraphicContext& graphics, uint64_t address, bool at_
 				return "a writable record source narrowed the mirror";
 			}
 			module.info.info.buffers.front().written = false;
-			scheduler.DeferOperation([] {}, header + DescriptorOffset, sizeof(uint32_t));
+			scheduler.DeferPriorityOperation([] {}, header + DescriptorOffset, sizeof(uint32_t));
 			if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}, &cause) ||
 			    cause.reason != BdaFullSyncReason::GpuWrittenTable) {
 				return "a pending update to a record source narrowed the mirror";
 			}
 			Finish(scheduler);
-			if (!renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}) || !mirror->Requested(target, block) ||
-			    mirror->AnyRequested(control, block) || mirror->AnyRequested(unmapped, block)) {
-				return "a large finite record target did not request exactly its mapped, unimported blocks";
-			}
+			if (!renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1})) return "a clean finite record table required a full sync";
+			if (!mirror->Requested(target, block)) return "a large finite record target lost its unimported block";
+			if (mirror->AnyRequested(control, block) || mirror->AnyRequested(unmapped, block)) return "a large finite record target requested an unrelated block";
 			vsharp(header + DescriptorOffset, bare, sizeof(uint32_t), 1u);
 			vsharp(header + TableStride + DescriptorOffset, target, sizeof(uint32_t), TargetRecords);
 			resources.buffers.front().dwords[2] = 2;
