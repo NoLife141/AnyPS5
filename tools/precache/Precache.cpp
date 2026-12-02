@@ -379,7 +379,7 @@ int PrecacheMain(int argc, char** argv) {
 	{
 		MasterSemaphore timeline(graphics);
 		DescriptorHeap descriptors(graphics, timeline);
-		PipelineCache cache(graphics, &heap, ShaderStorePath(), argc != 6, g_jobs_limit, workers);
+		PipelineCache cache(graphics, &heap, ShaderStorePath(), argc != 6, g_jobs_limit, workers, PipelineCache::StoreWarmup::Eager);
 		std::fprintf(stderr, "kyty_precache: WarmUp done after %.1f s\n",
 		             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 		Common::HostStatsSampler stats;

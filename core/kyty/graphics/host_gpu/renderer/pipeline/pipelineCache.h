@@ -529,9 +529,12 @@ SampledDescriptorsOverrun(std::span<const ShaderModule* const> stages, const Sam
 
 class PipelineCache {
 public:
+	enum class StoreWarmup { Configured, Eager };
+
 	PipelineCache(GraphicContext& graphics, ShaderRecompiler::IR::ImageHeapSource* image_heap,
 	              const std::filesystem::path& shader_store = {}, bool compile_compute_pipelines = true,
-	              size_t large_manifest_workers = 4, size_t manifest_workers = 0);
+	              size_t large_manifest_workers = 4, size_t manifest_workers = 0,
+	              StoreWarmup store_warmup = StoreWarmup::Configured);
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
 	void Save();
@@ -1178,7 +1181,7 @@ private:
 	void PostDueDriverCache(bool force = false);
 	void WriteDriverCache(bool checkpoint);
 
-	void WarmUp(const std::filesystem::path& path, bool driver_cache_restored);
+	void WarmUp(const std::filesystem::path& path, bool driver_cache_restored, StoreWarmup store_warmup);
 	void WarmUpNativePipelines() KYTY_REQUIRES(m_program_lock);
 	void CollectDeferredWalkers() KYTY_REQUIRES(m_program_lock);
 	void WarmSrtWalkers();
