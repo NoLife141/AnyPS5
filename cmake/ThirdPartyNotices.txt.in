@@ -1,0 +1,25 @@
+AnyKyty Launcher third-party notices
+
+The launcher and agent use Qt @Qt6_VERSION@.
+@qt_linkage_notice@
+See the accompanying Qt license files and
+https://www.qt.io/licensing/open-source-lgpl-obligations.
+
+Qt source:
+https://github.com/qt/qtbase/tree/v@Qt6_VERSION@
+https://github.com/qt/qtsvg/tree/v@Qt6_VERSION@
+
+The launcher's SELF reader adapts AnyPS5's tools/unwrap_self.py from
+AnyKyty commit 0f365fc29b5a9479ba07c403e8b20ea2e5660694. The upstream
+GPL-2.0 license is included in GPL-2.0-AnyPS5.txt.
+https://github.com/simnJS/AnyPS5/blob/0f365fc29b5a9479ba07c403e8b20ea2e5660694/tools/unwrap_self.py
+
+The Windows agent archive provider links Zstandard 1.5.7 statically. Its source
+and license are available at https://github.com/meta/zstd/tree/v1.5.7.
+The Zstandard license is included in the Windows deployment.
+
+IBM Plex Sans and IBM Plex Mono are distributed under the SIL Open Font
+License. Their license files are in this folder.
+
+The GitHub Invertocat artwork comes from the GitHub Brand Toolkit.
+https://brand.github.com/foundations/logo

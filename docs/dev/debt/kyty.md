@@ -1,1 +1,0 @@
-# kyty technical debt

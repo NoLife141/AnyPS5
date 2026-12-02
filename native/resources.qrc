@@ -1,0 +1,11 @@
+<RCC>
+  <qresource prefix="/">
+    <file alias="style.qss">assets/style.qss</file>
+    <file alias="artwork.png">assets/library-fallback.png</file>
+    <file alias="anyps5-mark.png">assets/anyps5-mark-256.png</file>
+    <!-- White Invertocat from the GitHub Brand Toolkit: https://brand.github.com/foundations/logo -->
+    <file alias="github-mark.png">assets/github-mark-white.png</file>
+    <file alias="plex-sans.ttf">assets/IBMPlexSans.ttf</file>
+    <file alias="plex-mono.ttf">assets/IBMPlexMono-Regular.ttf</file>
+  </qresource>
+</RCC>

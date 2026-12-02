@@ -1,0 +1,1359 @@
+#include "window.hpp"
+
+#include "components.hpp"
+#include "core.hpp"
+#include "dialogs.hpp"
+#include "ipc.hpp"
+#include "jobs.hpp"
+#include "telemetry.hpp"
+
+#include <QAction>
+#include <QButtonGroup>
+#include <QCloseEvent>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFontMetrics>
+#include <QHeaderView>
+#include <QIcon>
+#include <QImageReader>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPixmapCache>
+#include <QPlainTextEdit>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QSettings>
+#include <QShortcut>
+#include <QStackedWidget>
+#include <QStatusBar>
+#include <QStyle>
+#include <QStyledItemDelegate>
+#include <QTableWidget>
+#include <QTimer>
+#include <QUrl>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+#include <utility>
+
+namespace launcher {
+namespace {
+
+constexpr int identityRole = Qt::UserRole;
+constexpr int artRole = Qt::UserRole + 1;
+constexpr int readyRole = Qt::UserRole + 2;
+constexpr auto versionCheckSetting = "check_for_updates";
+
+class LauncherMark : public QWidget
+{
+public:
+    LauncherMark()
+    {
+        setFixedSize(32, 32);
+        setAccessibleName("AnyPS5");
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        icon.paint(&painter, rect());
+    }
+
+private:
+    const QIcon icon{":/anyps5-mark.png"};
+};
+
+QString sourceName(const Game& game)
+{
+    if (game.assetMode == "tar") return "Sparse Btrfs archive";
+    if (game.assetMode == "zar") return "ZArchive";
+    if (game.assetMode == "external") return "External App0";
+    return "App0 folder";
+}
+
+QString artworkPath(const Game* game, bool banner)
+{
+    if (game) {
+        if (QFileInfo(game->artwork).isFile())
+            return game->artwork;
+        QStringList roots;
+        if (!game->app0.isEmpty())
+            roots.append(game->app0);
+        if (!game->directory.isEmpty())
+            roots.append(QDir(game->directory).filePath("app0"));
+        if (!game->source.isEmpty())
+            roots.append(QFileInfo(game->source).absolutePath());
+        const QStringList names = banner ? QStringList{"pic1.png", "pic0.png", "pic1.jpg"} :
+                                           QStringList{"pic1.png", "pic0.png", "icon0.png"};
+        for (const auto& root : roots) {
+            for (const auto& name : names) {
+                const auto path = QDir(root).filePath("sce_sys/" + name);
+                if (QFileInfo(path).isFile())
+                    return path;
+            }
+        }
+    }
+    return banner ? QStringLiteral(":/artwork.png") : QString();
+}
+
+QPixmap artwork(const QString& path)
+{
+    if (path.isEmpty())
+        return {};
+    const auto key = path + "|" + QString::number(QFileInfo(path).lastModified().toMSecsSinceEpoch());
+    QPixmap result;
+    if (QPixmapCache::find(key, &result))
+        return result;
+    QImageReader reader(path);
+    reader.setAutoTransform(true);
+    if (const auto size = reader.size(); size.isValid() && size.width() > 1660)
+        reader.setScaledSize(size.scaled(1660, 1000, Qt::KeepAspectRatio));
+    result = QPixmap::fromImage(reader.read());
+    if (!result.isNull())
+        QPixmapCache::insert(key, result);
+    return result;
+}
+
+void crop(QPainter& painter, const QRectF& rect, const QPixmap& image)
+{
+    if (image.isNull()) {
+        painter.fillRect(rect, QColor("#18181F"));
+        return;
+    }
+    const auto scale = std::max(rect.width() / image.width(), rect.height() / image.height());
+    const auto width = rect.width() / scale;
+    const auto height = rect.height() / scale;
+    const QRectF source((image.width() - width) / 2, (image.height() - height) * .44, width, height);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawPixmap(rect, image, source);
+}
+
+class Banner : public QWidget
+{
+public:
+    Banner() { setMinimumHeight(232); }
+    void setArt(const QString& path)
+    {
+        auto current = QWidget::property("artwork").toString();
+        if (current != path) {
+            setProperty("artwork", path);
+            image_ = artwork(path);
+            update();
+        }
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const auto edges = QRectF(rect()).adjusted(.5, .5, -.5, -.5);
+        QPainterPath shape;
+        shape.addRoundedRect(edges, 8, 8);
+        painter.setClipPath(shape);
+        crop(painter, edges, image_);
+        painter.fillRect(edges, QColor(9, 9, 11, 75));
+        painter.setClipping(false);
+        painter.setPen(QColor("#27272F"));
+        painter.drawPath(shape);
+    }
+
+private:
+    QPixmap image_;
+};
+
+class Shelf;
+
+class Tile : public QStyledItemDelegate
+{
+public:
+    explicit Tile(QListWidget* parent) : QStyledItemDelegate(parent), shelf_(parent) {}
+    QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override
+    {
+        return shelf_->gridSize() - QSize(12, 12);
+    }
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        const auto name = index.data().toString();
+        const bool ready = index.data(readyRole).toBool();
+        const auto image = artwork(index.data(artRole).toString());
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        const auto rect = QRectF(option.rect).adjusted(.5, .5, -.5, -.5);
+        const bool highlighted = option.state & (QStyle::State_Selected | QStyle::State_MouseOver);
+        painter->setPen(QColor(highlighted ? "#818CF8" : "#27272F"));
+        painter->setBrush(QColor(highlighted ? "#22222B" : "#18181F"));
+        painter->drawRoundedRect(rect, 7, 7);
+        const auto area = rect.adjusted(6, 6, -6, -54);
+        QPainterPath clipping;
+        clipping.addRoundedRect(area, 4, 4);
+        painter->setClipPath(clipping);
+        if (!image.isNull())
+            crop(*painter, area, image);
+        else
+            placeholder(*painter, area, name, option.font);
+        painter->setClipping(false);
+        auto title = option.font;
+        title.setPixelSize(15);
+        title.setWeight(QFont::DemiBold);
+        painter->setFont(title);
+        painter->setPen(QColor("#F4F4F5"));
+        const auto shortName = QFontMetrics(title).elidedText(name, Qt::ElideRight, qRound(rect.width() - 24));
+        painter->drawText(QRectF(rect.x() + 12, rect.bottom() - 47, rect.width() - 24, 21),
+                          Qt::AlignVCenter, shortName);
+        auto footer = option.font;
+        footer.setPixelSize(12);
+        painter->setFont(footer);
+        painter->setPen(QColor(ready ? "#34D399" : "#FBBF24"));
+        painter->drawText(QRectF(rect.x() + 12, rect.bottom() - 24, rect.width() - 24, 16),
+                          Qt::AlignVCenter, ready ? "Ready to play" : "Setup needed");
+        painter->restore();
+    }
+
+private:
+    static void placeholder(QPainter& painter, const QRectF& area, const QString& name, QFont title)
+    {
+        constexpr std::array<std::array<const char*, 2>, 4> colors{{
+            {"#22222B", "#818CF8"}, {"#22222B", "#A1A1AA"}, {"#18181F", "#F4F4F5"}, {"#18181F", "#818CF8"}
+        }};
+        unsigned value = 0;
+        for (const QChar character : name.toCaseFolded())
+            value = value * 31 + character.unicode();
+        const auto& scheme = colors[value % colors.size()];
+        painter.fillRect(area, QColor(scheme[0]));
+        auto ink = QColor(scheme[1]);
+        ink.setAlpha(70);
+        painter.setPen(ink);
+        for (int line = 0; line < 7; ++line) {
+            const auto x = area.right() - line * 11 + 10;
+            painter.drawLine(QPointF(x, area.top()), QPointF(x - 73, area.bottom()));
+        }
+        const auto words = name.split(' ', Qt::SkipEmptyParts);
+        const auto initial = words.size() > 1 ? words[0].left(1) + words[1].left(1) : name.left(2);
+        title.setPixelSize(36);
+        title.setWeight(QFont::DemiBold);
+        painter.setFont(title);
+        painter.setPen(QColor(scheme[1]));
+        painter.drawText(area.adjusted(16, 0, -12, 0), Qt::AlignVCenter, initial.toUpper());
+    }
+
+    QListWidget* shelf_;
+};
+
+class Shelf : public QListWidget
+{
+public:
+    Shelf()
+    {
+        setObjectName("tiles");
+        setViewMode(QListView::IconMode);
+        setMovement(QListView::Static);
+        setResizeMode(QListView::Adjust);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setGridSize({220, 170});
+        setMouseTracking(true);
+        setUniformItemSizes(true);
+        setItemDelegate(new Tile(this));
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QListWidget::resizeEvent(event);
+        const auto width = maximumViewportSize().width() - verticalScrollBar()->sizeHint().width() - 7;
+        const auto columns = std::max(1, width / 205);
+        const auto cell = std::max(150, width / columns);
+        const QSize size(cell, qRound((cell - 25) * .55) + 60);
+        if (gridSize() != size)
+            setGridSize(size);
+    }
+};
+
+void openLocal(const QString& path)
+{
+    if (!path.isEmpty())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
+
+struct Page
+{
+    QVBoxLayout* body;
+    QHBoxLayout* heading;
+};
+
+} // namespace
+
+struct Window::Impl
+{
+    Window& owner;
+    Library library;
+    Jobs jobs;
+    Bridge bridge;
+    QSettings prefs;
+    std::optional<Snapshot> upstreamState;
+    CookState cookState;
+    QString cookMarker;
+    QPointer<QProcess> archiveProcess;
+    QString archiveGame;
+    QString archivePath;
+    QString archiveError;
+    bool archiveStopping = false;
+    bool shelfVisible;
+    QStringList pending;
+
+    QButtonGroup* nav;
+    QStackedWidget* pages;
+    QStackedWidget* libraryStack;
+    QPushButton* allGames;
+    QPushButton* addGame;
+    QPushButton* runtimeSetup;
+    QLineEdit* search;
+    QLabel* gameCount;
+    QListWidget* gameList;
+    Shelf* shelf;
+    Banner* emptyLibrary;
+    QLabel* emptySearch;
+    QPushButton* addFirst;
+    Banner* banner;
+    QFrame* bannerCaption;
+    QLabel* title;
+    QLabel* identifiers;
+    QPushButton* play;
+    QPushButton* prepare;
+    QPushButton* closeGame;
+    QPushButton* shadersLink;
+    QPushButton* manage;
+    QAction* edit;
+    QAction* remove;
+    QAction* refresh;
+    QLabel* gameStatus;
+    QLabel* folder;
+    QLabel* source;
+    QPushButton* openGame;
+    QPushButton* openCache;
+    QLabel* cache;
+    QLabel* recent;
+    QPushButton* recentLog;
+    Dashboard* dashboard;
+    QPushButton* import;
+    QPushButton* cookOptions;
+    QAction* modulesOnly;
+    QPushButton* startCook;
+    QPushButton* stopCook;
+    QPushButton* clone;
+    QPushButton* fetch;
+    QPushButton* update;
+    QPushButton* build;
+    QLabel* checkout;
+    QLabel* revision;
+    QTableWidget* commits;
+    QLabel* activity;
+    QPlainTextEdit* log;
+    QPushButton* audit;
+    QPushButton* openLog;
+    QPushButton* force;
+    QString cookHint;
+
+    explicit Impl(Window& window, const QString& directory)
+        : owner(window), library(directory), jobs(directory, &window),
+          bridge(directory, [this](const QJsonObject& request) { return dispatch(request); }, &window),
+          prefs(QDir(directory).filePath("window.ini"), QSettings::IniFormat),
+          shelfVisible(prefs.value("library_overview", library.selected.isEmpty()).toBool())
+    {
+        owner.setWindowTitle("Launcher");
+        owner.setMinimumSize(900, 640);
+        owner.resize(1190, 820);
+        owner.restoreGeometry(prefs.value("window_geometry").toByteArray());
+        makeShell();
+        makeLibrary();
+        makeShaders();
+        makeUpstream();
+        makeActivity();
+        jobs.changed = [this] { jobChanged(); };
+        jobs.line = [this](const QString& line) {
+            pending.append(line);
+            if (pending.size() > 1500)
+                pending.removeFirst();
+            if (jobs.kind == "cook")
+                cookState.feed(line);
+        };
+        auto* pulse = new QTimer(&owner);
+        QObject::connect(pulse, &QTimer::timeout, &owner, [this] { renderProgress(); });
+        pulse->start(950);
+        auto* logPulse = new QTimer(&owner);
+        QObject::connect(logPulse, &QTimer::timeout, &owner, [this] {
+            if (!pending.isEmpty()) {
+                log->appendPlainText(pending.join('\n'));
+                pending.clear();
+            }
+        });
+        logPulse->start(100);
+        owner.statusBar()->showMessage(bridge.listening() ? "Ready" : "Local agent unavailable");
+        openPage(0);
+        rebuildGames(library.selected);
+        renderUpstream();
+        if (!library.runtime.checkout.isEmpty())
+            QTimer::singleShot(0, &owner, [this] { if (!busy()) safe([this] { checkUpstream(false, false); }); });
+    }
+
+    bool busy() const { return jobs.busy() || archiveProcess; }
+    Game* game() { return library.find(library.selected); }
+
+    void safe(const std::function<void()>& action)
+    {
+        try {
+            action();
+        } catch (const std::exception& error) {
+            QMessageBox::warning(&owner, "AnyKyty Launcher", QString::fromUtf8(error.what()));
+        }
+    }
+
+    void requireIdle() const
+    {
+        if (busy())
+            throw std::runtime_error("Wait for the current job to finish.");
+    }
+
+    Game selection()
+    {
+        if (auto* selected = game())
+            return *selected;
+        throw std::runtime_error("Choose a game from the library.");
+    }
+
+    QPushButton* action(const QString& label, std::function<void()> callback, const QString& role = {})
+    {
+        auto* control = button(label, role);
+        QObject::connect(control, &QPushButton::clicked, &owner, [this, callback = std::move(callback)] { safe(callback); });
+        return control;
+    }
+
+    QAction* item(QMenu* menu, const QString& label, std::function<void()> callback)
+    {
+        auto* entry = menu->addAction(label);
+        QObject::connect(entry, &QAction::triggered, &owner, [this, callback = std::move(callback)] { safe(callback); });
+        return entry;
+    }
+
+    void makeShell()
+    {
+        constexpr int railWidth = 218;
+        constexpr int railInset = 14;
+        constexpr int contentGutter = 22;
+        auto* canvas = new QWidget;
+        canvas->setObjectName("canvas");
+        canvas->setFocusPolicy(Qt::ClickFocus);
+        owner.setCentralWidget(canvas);
+        auto* shell = new QVBoxLayout(canvas);
+        shell->setContentsMargins(0, 0, 0, 0);
+        shell->setSpacing(0);
+        auto* top = new QFrame;
+        top->setObjectName("top");
+        top->setFixedHeight(52);
+        auto* topRow = new QHBoxLayout(top);
+        topRow->setContentsMargins(0, 0, contentGutter, 0);
+        topRow->setSpacing(contentGutter);
+        auto* identity = new QFrame;
+        identity->setObjectName("topIdentity");
+        identity->setFixedWidth(railWidth);
+        auto* identityRow = new QHBoxLayout(identity);
+        identityRow->setContentsMargins(railInset, 0, railInset, 0);
+        identityRow->addWidget(new LauncherMark, 0, Qt::AlignVCenter);
+        identityRow->addStretch();
+        topRow->addWidget(identity);
+
+        auto* navigation = new QHBoxLayout;
+        navigation->setSpacing(4);
+        nav = new QButtonGroup(&owner);
+        const std::array<QString, 4> names{"Library", "Shaders", "Upstream", "Activity"};
+        for (int index = 0; index < static_cast<int>(names.size()); ++index) {
+            auto* control = action(names[index], [this, index] { openPage(index); }, "tab");
+            control->setCheckable(true);
+            control->setFocusPolicy(Qt::TabFocus);
+            nav->addButton(control, index);
+            navigation->addWidget(control, 0, Qt::AlignVCenter);
+        }
+        topRow->addLayout(navigation);
+        topRow->addStretch();
+        auto* github = action({}, [] {
+            if (!QDesktopServices::openUrl(QUrl(upstream)))
+                throw std::runtime_error("Could not open the upstream repository.");
+        }, "repositoryLink");
+        github->setIcon(QIcon(":/github-mark.png"));
+        github->setIconSize(QSize(24, 24));
+        github->setFixedSize(40, 40);
+        github->setAccessibleName("Open AnyPS5 on GitHub");
+        github->setToolTip("Open AnyPS5 on GitHub");
+        github->setFocusPolicy(Qt::TabFocus);
+        topRow->addWidget(github, 0, Qt::AlignVCenter);
+        shell->addWidget(top);
+
+        auto* main = new QHBoxLayout;
+        main->setContentsMargins(0, 0, contentGutter, 0);
+        main->setSpacing(contentGutter);
+        shell->addLayout(main, 1);
+        auto* rail = new QFrame;
+        rail->setObjectName("rail");
+        rail->setFixedWidth(railWidth);
+        auto* side = new QVBoxLayout(rail);
+        side->setContentsMargins(railInset, 20, railInset, 13);
+        side->setSpacing(8);
+        main->addWidget(rail);
+        pages = new QStackedWidget;
+        main->addWidget(pages, 1);
+
+        allGames = action("All games", [this] { shelfVisible = true; openPage(0); renderGame(); }, "railButton");
+        allGames->setCheckable(true);
+        side->addWidget(allGames);
+        search = new QLineEdit;
+        search->setPlaceholderText("Find a game");
+        search->setClearButtonEnabled(true);
+        side->addWidget(search);
+        QObject::connect(search, &QLineEdit::textChanged, &owner, [this] { filterGames(); });
+        auto* find = new QShortcut(QKeySequence::Find, &owner);
+        QObject::connect(find, &QShortcut::activated, search, [this] { search->setFocus(); });
+        gameCount = text({}, "caption");
+        side->addWidget(gameCount);
+        gameList = new QListWidget;
+        gameList->setObjectName("games");
+        gameList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        gameList->setTextElideMode(Qt::ElideRight);
+        side->addWidget(gameList, 1);
+        QObject::connect(gameList, &QListWidget::currentItemChanged, &owner, [this] { selected(); });
+        const auto showGame = [this] {
+            if (game() && pages->currentIndex() == 0) { shelfVisible = false; renderGame(); }
+        };
+        QObject::connect(gameList, &QListWidget::itemClicked, &owner, showGame);
+        QObject::connect(gameList, &QListWidget::itemActivated, &owner, showGame);
+        addGame = action("Add a game…", [this] { addOrEdit(false); });
+        side->addWidget(addGame);
+        runtimeSetup = action("Runtime setup…", [this] { configureRuntime(); }, "runtimeSetup");
+        side->addWidget(runtimeSetup);
+        side->addWidget(action("Launcher setup…", [this] { configureLauncher(); }, "launcherSetup"));
+        canvas->setFocus(Qt::OtherFocusReason);
+    }
+
+    Page page(const QString& title)
+    {
+        auto* page = new QWidget;
+        page->setObjectName("canvas");
+        auto* content = new QVBoxLayout(page);
+        content->setContentsMargins(0, 18, 4, 12);
+        content->setSpacing(14);
+        auto* heading = new QHBoxLayout;
+        heading->setSpacing(9);
+        heading->addWidget(text(title, "heading"), 1);
+        content->addLayout(heading);
+        auto* scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        scroll->setWidget(page);
+        pages->addWidget(scroll);
+        return {content, heading};
+    }
+
+    void makeLibrary()
+    {
+        const auto view = page("Library");
+        libraryStack = new QStackedWidget;
+        view.body->addWidget(libraryStack, 1);
+        auto* collection = new QWidget;
+        auto* collectionBody = new QVBoxLayout(collection);
+        collectionBody->setContentsMargins(0, 0, 0, 0);
+        collectionBody->setSpacing(14);
+        shelf = new Shelf;
+        collectionBody->addWidget(shelf, 1);
+        const auto activateTile = [this](QListWidgetItem* entry) {
+            const auto id = entry->data(identityRole).toString();
+            for (int i = 0; i < gameList->count(); ++i) {
+                if (auto* row = gameList->item(i); row->data(identityRole).toString() == id) {
+                    gameList->setCurrentItem(row);
+                    shelfVisible = false;
+                    renderGame();
+                    break;
+                }
+            }
+        };
+        QObject::connect(shelf, &QListWidget::itemClicked, &owner, activateTile);
+        QObject::connect(shelf, &QListWidget::itemActivated, &owner, activateTile);
+        emptyLibrary = new Banner;
+        emptyLibrary->setArt(":/artwork.png");
+        auto* welcome = new QVBoxLayout(emptyLibrary);
+        welcome->setContentsMargins(22, 18, 22, 24);
+        welcome->addStretch();
+        welcome->addWidget(text("Your library is empty", "heroTitle"));
+        addFirst = action("Add a game…", [this] { addOrEdit(false); }, "primary");
+        welcome->addWidget(addFirst, 0, Qt::AlignLeft);
+        collectionBody->addWidget(emptyLibrary);
+        emptySearch = text("No games match this search.", "muted");
+        collectionBody->addWidget(emptySearch);
+        collectionBody->addStretch();
+        libraryStack->addWidget(collection);
+
+        auto* detail = new QWidget;
+        auto* content = new QVBoxLayout(detail);
+        content->setContentsMargins(0, 0, 0, 0);
+        content->setSpacing(14);
+        banner = new Banner;
+        auto* artLayout = new QVBoxLayout(banner);
+        artLayout->setContentsMargins(14, 16, 22, 14);
+        artLayout->addStretch();
+        bannerCaption = new QFrame;
+        bannerCaption->setObjectName("heroCaption");
+        bannerCaption->setMaximumWidth(590);
+        auto* captions = new QVBoxLayout(bannerCaption);
+        captions->setContentsMargins(9, 3, 10, 7);
+        captions->setSpacing(2);
+        title = text({}, "heroTitle", true);
+        identifiers = text({}, "heroMeta");
+        captions->addWidget(title);
+        captions->addWidget(identifiers);
+        artLayout->addWidget(bannerCaption, 0, Qt::AlignLeft);
+        content->addWidget(banner);
+
+        auto* actions = new QHBoxLayout;
+        actions->setSpacing(9);
+        play = action("Play", [this] { launch(selection()); }, "primary");
+        play->setMinimumWidth(132);
+        prepare = action("Prepare runtime", [this] { prepareGameRuntime(selection()); }, "primary");
+        closeGame = action("Close game", [this] { jobs.closeGame(); }, "primary");
+        shadersLink = action("Shader preparation", [this] { openPage(1); });
+        for (auto* control : {play, prepare, closeGame, shadersLink})
+            actions->addWidget(control);
+        actions->addStretch();
+        manage = button("Manage");
+        auto* menu = new QMenu(manage);
+        edit = item(menu, "Edit game…", [this] { addOrEdit(true); });
+        refresh = item(menu, "Refresh libraries…", [this] { refreshGameLibraries(); });
+        menu->addSeparator();
+        remove = item(menu, "Remove from library…", [this] { removeGame(); });
+        manage->setMenu(menu);
+        actions->addWidget(manage);
+        content->addLayout(actions);
+        gameStatus = text({}, "muted", true);
+        content->addWidget(gameStatus);
+        auto* row = new QHBoxLayout;
+        row->setSpacing(14);
+        const auto files = panel("Game files");
+        folder = text({}, "muted", true);
+        source = text({}, "muted", true);
+        files.body->addWidget(folder);
+        files.body->addWidget(source);
+        files.body->addStretch();
+        openGame = action("Open runtime folder", [this] { openLocal(selection().directory); });
+        files.body->addWidget(openGame, 0, Qt::AlignLeft);
+        row->addWidget(files.widget, 1);
+        const auto data = panel("Shader cache");
+        cache = text({}, "muted", true);
+        data.body->addWidget(cache);
+        data.body->addStretch();
+        openCache = action("Open cache folder", [this] { openLocal(selection().cache()); });
+        data.body->addWidget(openCache, 0, Qt::AlignLeft);
+        row->addWidget(data.widget, 1);
+        content->addLayout(row);
+        auto* last = new QHBoxLayout;
+        recent = text({}, "muted", true);
+        recentLog = action("Open last game log", [this] { openLocal(lastRun(selection()).absoluteFilePath()); });
+        last->addWidget(recent, 1);
+        last->addWidget(recentLog);
+        content->addLayout(last);
+        content->addStretch();
+        libraryStack->addWidget(detail);
+    }
+
+    void makeShaders()
+    {
+        const auto view = page("Shader preparation");
+        import = button("Import recipes");
+        auto* recipes = new QMenu(import);
+        item(recipes, "From ZIP…", [this] { importRecipe(false); });
+        item(recipes, "From folder…", [this] { importRecipe(true); });
+        import->setMenu(recipes);
+        cookOptions = button("Options");
+        auto* settings = new QMenu(cookOptions);
+        modulesOnly = settings->addAction("Modules only");
+        modulesOnly->setCheckable(true);
+        modulesOnly->setToolTip("Skips compute pipeline creation. Graphics pipelines may still warm.");
+        settings->setToolTipsVisible(true);
+        cookOptions->setMenu(settings);
+        stopCook = action("Save and stop", [this] { stopCooking(); });
+        startCook = action("Start precook", [this] { cook(selection(), 3600, modulesOnly->isChecked()); }, "primary");
+        for (auto* control : {import, cookOptions, stopCook, startCook})
+            view.heading->addWidget(control);
+        dashboard = new Dashboard;
+        view.body->addWidget(dashboard);
+    }
+
+    void makeUpstream()
+    {
+        const auto view = page("Upstream");
+        clone = action("Clone AnyKyty…", [this] { cloneSource(); });
+        fetch = action("Check upstream", [this] { checkUpstream(true, false); });
+        update = action("Fast-forward", [this] { checkUpstream(true, true); }, "primary");
+        for (auto* control : {clone, fetch, update})
+            view.heading->addWidget(control);
+        const auto runtime = panel("Runtime source");
+        checkout = text({}, "muted", true);
+        checkout->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        revision = text({}, "metricSmall", true);
+        runtime.body->addWidget(checkout);
+        runtime.body->addWidget(revision);
+        auto* tools = new QHBoxLayout;
+        build = action("Build runtime", [this] { buildSource(); });
+        tools->addWidget(build);
+        tools->addStretch();
+        runtime.body->addLayout(tools);
+        view.body->addWidget(runtime.widget);
+
+        const auto history = panel("Recent commits");
+        commits = new QTableWidget(0, 3);
+        commits->setHorizontalHeaderLabels({"Revision", "Date", "Commit"});
+        commits->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        commits->verticalHeader()->hide();
+        commits->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        commits->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        commits->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        commits->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        commits->setSelectionBehavior(QAbstractItemView::SelectRows);
+        commits->setShowGrid(false);
+        commits->setMinimumHeight(280);
+        commits->setWordWrap(false);
+        QObject::connect(commits, &QTableWidget::cellDoubleClicked, &owner, [this](int row, int) {
+            if (auto* revision = commits->item(row, 0))
+                QDesktopServices::openUrl(QUrl(upstream + "/commit/" + revision->text()));
+        });
+        history.body->addWidget(commits, 1);
+        view.body->addWidget(history.widget, 1);
+    }
+
+    void makeActivity()
+    {
+        const auto view = page("Activity");
+        audit = action("Audit last game run", [this] { auditLast(); });
+        openLog = action("Open log", [this] { openLocal(jobs.logPath); });
+        force = action("Force stop…", [this] {
+            if (QMessageBox::question(&owner, "Force stop", "End the process immediately? Unsaved game or cache data may be lost.") ==
+                QMessageBox::Yes)
+                jobs.forceStop();
+        });
+        for (auto* control : {audit, openLog, force})
+            view.heading->addWidget(control);
+        const auto output = panel();
+        activity = text("No activity", "panelTitle", true);
+        output.header->addWidget(activity, 1);
+        log = new QPlainTextEdit;
+        log->setObjectName("log");
+        log->setReadOnly(true);
+        log->setMaximumBlockCount(1500);
+        log->setLineWrapMode(QPlainTextEdit::NoWrap);
+        log->setMinimumHeight(310);
+        output.body->addWidget(log, 1);
+        view.body->addWidget(output.widget, 1);
+    }
+
+    void openPage(int index)
+    {
+        pages->setCurrentIndex(index);
+        nav->button(index)->setChecked(true);
+        allGames->setChecked(index == 0 && (shelfVisible || !game()));
+        if (index == 1)
+            renderProgress();
+    }
+
+    void filterGames()
+    {
+        shelf->clear();
+        const auto hint = search->text().trimmed();
+        for (int i = 0; i < library.games.size(); ++i) {
+            const auto& entry = library.games[i];
+            const bool match = (entry.name + ' ' + entry.titleId + ' ' + entry.version).contains(hint, Qt::CaseInsensitive);
+            gameList->item(i)->setHidden(!match);
+            if (match) {
+                auto* tile = new QListWidgetItem(entry.name, shelf);
+                tile->setData(identityRole, entry.id);
+                tile->setData(artRole, artworkPath(&entry, false));
+                tile->setData(readyRole, QFileInfo(entry.binary()).isFile());
+                tile->setToolTip(entry.name);
+            }
+        }
+        const auto count = library.games.size();
+        gameCount->setText(QString("%1 %2").arg(count).arg(count == 1 ? "GAME" : "GAMES"));
+        emptyLibrary->setVisible(!count);
+        emptySearch->setVisible(count && !shelf->count());
+        shelf->setVisible(shelf->count() > 0);
+        if (!hint.isEmpty() && pages->currentIndex() == 0 && !shelfVisible) {
+            shelfVisible = true;
+            renderGame();
+        }
+    }
+
+    void rebuildGames(const QString& id)
+    {
+        const auto preferred = id;
+        gameList->blockSignals(true);
+        gameList->clear();
+        for (const auto& entry : library.games) {
+            auto* row = new QListWidgetItem(entry.name, gameList);
+            row->setData(identityRole, entry.id);
+            row->setToolTip(entry.name);
+            if (entry.id == preferred)
+                gameList->setCurrentItem(row);
+        }
+        if (gameList->count() && !gameList->currentItem())
+            gameList->setCurrentRow(0);
+        gameList->blockSignals(false);
+        filterGames();
+        selected();
+    }
+
+    void selected()
+    {
+        const auto* entry = gameList->currentItem();
+        library.selected = entry ? entry->data(identityRole).toString() : QString();
+        safe([this] { library.save(); });
+        renderGame();
+    }
+
+    QFileInfo lastRun(const Game& entry) const
+    {
+        const auto logs = QDir(jobs.logsDirectory).entryInfoList(
+            QStringList{"*-play-" + entry.id + "-*.log"}, QDir::Files, QDir::Time);
+        return logs.isEmpty() ? QFileInfo() : logs.front();
+    }
+
+    void renderGame()
+    {
+        const auto* selected = game();
+        const bool ready = selected && QFileInfo(selected->binary()).isFile();
+        const bool showingShelf = shelfVisible || !selected;
+        libraryStack->setCurrentIndex(showingShelf ? 0 : 1);
+        allGames->setChecked(showingShelf && pages->currentIndex() == 0);
+        const auto path = artworkPath(selected, true);
+        banner->setArt(path);
+        const bool contrast = path != ":/artwork.png";
+        if (bannerCaption->property("contrast").toBool() != contrast) {
+            bannerCaption->setProperty("contrast", contrast);
+            bannerCaption->style()->unpolish(bannerCaption);
+            bannerCaption->style()->polish(bannerCaption);
+        }
+        const bool playing = selected && jobs.busy() && jobs.kind == "play" && jobs.gameId == selected->id;
+        play->setVisible(ready && !playing);
+        closeGame->setVisible(playing);
+        prepare->setVisible(selected && !ready && (!selected->source.isEmpty() || selected->assetMode == "tar"));
+        if (selected) {
+            title->setText(selected->name);
+            QStringList meta;
+            if (!selected->titleId.isEmpty()) meta.append(selected->titleId);
+            if (!selected->version.isEmpty()) meta.append(selected->version);
+            identifiers->setText(meta.join("  ·  "));
+            identifiers->setVisible(!meta.isEmpty());
+            gameStatus->setText(playing ? "Running" : ready ? "Ready to play" : "Runtime needs preparation");
+            folder->setText("Runtime  ·  " + QFileInfo(selected->directory).fileName());
+            folder->setToolTip(QDir::toNativeSeparators(selected->directory));
+            source->setText("Source  ·  " + sourceName(*selected));
+            source->setToolTip(selected->archive.isEmpty() ? selected->app0 : selected->archive);
+            const auto last = lastRun(*selected);
+            recent->setText(last.exists() ? "Last session  ·  " + last.lastModified().toString("dd MMM yyyy, HH:mm") : QString());
+            recent->setVisible(last.exists());
+            recentLog->setVisible(last.exists());
+            qsizetype files = 0;
+            qint64 size = 0;
+            for (const auto& count : cacheSummary(*selected)) { files += count.count; size += count.bytes; }
+            cache->setText(files ? QString("%1 %2  ·  %3 MiB").arg(files).arg(files == 1 ? "file" : "files")
+                            .arg(size / 1048576.0, 0, 'f', 1) : "Play to record variants or import a recipe set.");
+            cookHint = cookPrerequisite(*selected, library.runtime);
+        } else {
+            cookHint.clear();
+        }
+        controls();
+        renderProgress();
+    }
+
+    void controls()
+    {
+        const auto* selected = game();
+        const bool idle = !busy();
+        for (auto* control : {addGame, addFirst, runtimeSetup, clone})
+            control->setEnabled(idle);
+        for (auto* control : {manage, play, prepare, cookOptions})
+            control->setEnabled(selected && idle);
+        refresh->setEnabled(selected && QFileInfo(selected->binary()).isFile() && idle);
+        openGame->setEnabled(selected && QFileInfo(selected->directory).isDir());
+        openCache->setEnabled(selected && QFileInfo(selected->cache()).isDir());
+        import->setEnabled(selected && QFileInfo(selected->directory).isDir() && idle);
+        startCook->setEnabled(selected && idle && cookHint.isEmpty());
+        startCook->setToolTip(cookHint);
+        const bool source = !library.runtime.checkout.isEmpty();
+        fetch->setEnabled(source && idle);
+        build->setEnabled(source && idle);
+        update->setEnabled(source && idle && upstreamState && !upstreamState->dirty &&
+                           upstreamState->branch == library.runtime.upstreamBranch);
+        audit->setEnabled(selected && idle && lastRun(*selected).exists());
+        openLog->setEnabled(!jobs.logPath.isEmpty());
+        force->setEnabled(jobs.childRunning());
+    }
+
+    void renderProgress()
+    {
+        const bool cooking = jobs.busy() && jobs.kind == "cook";
+        const auto* selected = cooking ? library.find(cookState.gameId) : game();
+        const auto* displayed = selected && selected->id == cookState.gameId && cookState.clock.isValid() ? &cookState : nullptr;
+        stopCook->setVisible(cooking && cookState.structured);
+        startCook->setVisible(!cooking || !cookState.structured);
+        stopCook->setEnabled(!cookMarker.isEmpty() && !QFileInfo::exists(cookMarker));
+        if (pages->currentIndex() == 1)
+            dashboard->display(selected, displayed, cookHint);
+    }
+
+    void renderUpstream()
+    {
+        commits->setRowCount(0);
+        checkout->setText(library.runtime.checkout.isEmpty() ? "Select an existing AnyKyty checkout or clone upstream."
+                                                            : QDir::toNativeSeparators(library.runtime.checkout));
+        revision->setVisible(upstreamState.has_value());
+        if (!upstreamState)
+            return;
+        const auto& info = *upstreamState;
+        auto state = info.branch + "  ·  " + info.local.left(12) + (info.dirty ? "  ·  Local changes" : "  ·  Clean checkout");
+        if (info.branch != library.runtime.upstreamBranch)
+            state += "  ·  Tracking " + library.runtime.upstreamBranch;
+        if (!info.remote.isEmpty())
+            state += "  ·  Upstream " + info.remote.left(12);
+        revision->setText(state);
+        commits->setRowCount(static_cast<int>(info.commits.size()));
+        for (int i = 0; i < commits->rowCount(); ++i) {
+            const auto& row = info.commits[i];
+            const std::array<QString, 3> cells{row.id, row.date, row.subject};
+            for (int j = 0; j < static_cast<int>(cells.size()); ++j) {
+                auto* field = new QTableWidgetItem(cells[j]);
+                field->setToolTip(cells[j]);
+                commits->setItem(i, j, field);
+            }
+        }
+    }
+
+    void clearLog()
+    {
+        pending.clear();
+        log->clear();
+    }
+
+    void jobChanged()
+    {
+        QString message;
+        if (jobs.busy())
+            message = jobs.label;
+        else if (archiveProcess)
+            message = archiveStopping ? "Releasing App0" : "Opening the local game archive";
+        else if (jobs.lastResult)
+            message = jobs.label + "  ·  " + (jobs.lastResult->code ? QString("exit %1").arg(jobs.lastResult->code) : "finished");
+        else
+            message = "Ready";
+        activity->setText(message);
+        owner.statusBar()->showMessage(message);
+        renderGame();
+    }
+
+    void addOrEdit(bool existing)
+    {
+        requireIdle();
+        auto* selected = existing ? game() : nullptr;
+        auto change = editGameDialog(&owner, selected, QDir(library.directory).filePath("games"));
+        if (!change)
+            return;
+        if (selected)
+            *selected = *change;
+        else
+            library.games.append(*change);
+        shelfVisible = false;
+        rebuildGames(change->id);
+        openPage(0);
+    }
+
+    void removeGame()
+    {
+        requireIdle();
+        const auto entry = selection();
+        if (QMessageBox::question(&owner, "Remove game",
+            QString("Remove %1 from the library? Its game files, logs, and saves stay on disk.").arg(entry.name)) != QMessageBox::Yes)
+            return;
+        library.games.removeIf([&](const Game& row) { return row.id == entry.id; });
+        rebuildGames({});
+    }
+
+    void configureRuntime()
+    {
+        requireIdle();
+        auto change = editRuntimeDialog(&owner, library.runtime);
+        if (!change)
+            return;
+        if (change->checkout != library.runtime.checkout)
+            upstreamState.reset();
+        library.runtime = *change;
+        library.save();
+        renderUpstream();
+        renderGame();
+        if (!library.runtime.checkout.isEmpty())
+            checkUpstream(false, false);
+    }
+
+    void configureLauncher()
+    {
+        const auto enabled = editLauncherDialog(&owner, library.directory, owner.versionCheckEnabled());
+        if (!enabled.has_value())
+            return;
+        prefs.setValue(versionCheckSetting, *enabled);
+        prefs.sync();
+        if (prefs.status() != QSettings::NoError)
+            throw std::runtime_error("Could not save launcher setup.");
+    }
+
+    void endArchive()
+    {
+        if (!archiveProcess)
+            return;
+        archiveStopping = true;
+        archiveProcess->write("stop\n");
+        archiveProcess->closeWriteChannel();
+    }
+
+    void withArchive(const Game& entry, std::function<void(QString)> ready)
+    {
+        if (entry.assetMode != "tar") {
+            ready({});
+            return;
+        }
+#ifndef Q_OS_WIN
+        throw std::runtime_error("Use a mounted external App0 folder on Linux.");
+#else
+        const auto helper = QDir(QCoreApplication::applicationDirPath()).filePath("anykyty-agent.exe");
+        if (!QFileInfo(helper).isFile())
+            throw std::runtime_error("The native App0 provider is missing from this installation.");
+        const auto mounts = QDir(library.directory).filePath("mounts");
+        if (!QDir().mkpath(mounts))
+            throw std::runtime_error("Could not create the local App0 mount directory.");
+        archivePath = QDir(mounts).filePath(newId().left(12));
+        archiveGame = entry.id;
+        archiveError.clear();
+        archiveStopping = false;
+        clearLog();
+        auto* provider = new QProcess(&owner);
+        archiveProcess = provider;
+        QStringList args{"archive", entry.archive, archivePath};
+        if (!entry.archiveMember.isEmpty()) args << "--member" << entry.archiveMember;
+        if (!entry.archiveContent.isEmpty()) args << "--content" << entry.archiveContent;
+        const auto overlay = QDir(entry.directory).filePath("app0");
+        if (QFileInfo(overlay).isDir()) args << "--overlay" << overlay;
+        const auto failed = [this, provider](int code) {
+            if (archiveProcess != provider)
+                return;
+            const auto extra = QString::fromUtf8(provider->readAllStandardError()).trimmed();
+            if (!extra.isEmpty())
+                archiveError = extra;
+            const bool expected = archiveStopping && !code;
+            archiveProcess = nullptr;
+            archiveGame.clear();
+            provider->deleteLater();
+            jobChanged();
+            if (!expected) {
+                pending.append(archiveError.isEmpty() ? QString("Native App0 provider exited with code %1.").arg(code) : archiveError);
+                activity->setText("Archive projection failed");
+                openPage(3);
+            }
+        };
+        QObject::connect(provider, &QProcess::errorOccurred, &owner, [failed](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) failed(1);
+        });
+        QObject::connect(provider, &QProcess::finished, &owner, [failed](int code, QProcess::ExitStatus) { failed(code); });
+        QObject::connect(provider, &QProcess::readyReadStandardError, &owner, [this, provider] {
+            archiveError = QString::fromUtf8(provider->readAllStandardError()).trimmed();
+            if (jobs.busy()) jobs.publish(archiveError);
+            else pending.append(archiveError);
+        });
+        QObject::connect(provider, &QProcess::readyReadStandardOutput, &owner, [this, provider, ready, started = false]() mutable {
+            while (provider->canReadLine()) {
+                const auto line = QString::fromUtf8(provider->readLine()).trimmed();
+                if (!started && line.startsWith("READY ")) {
+                    started = true;
+                    try {
+                        ready(archivePath);
+                    } catch (const std::exception& error) {
+                        pending.append(QString::fromUtf8(error.what()));
+                        openPage(3);
+                        endArchive();
+                    }
+                } else if (!line.isEmpty()) {
+                    pending.append(line);
+                }
+            }
+        });
+        provider->start(helper, args);
+        jobChanged();
+#endif
+    }
+
+    void launch(Game entry)
+    {
+        requireIdle();
+        if (!QFileInfo(entry.binary()).isFile())
+            throw std::runtime_error("Prepare the game runtime before playing.");
+        auto runtime = library.runtime;
+        withArchive(entry, [this, entry, runtime](const QString& mount) {
+            const auto command = launchCommand(entry, runtime, mount);
+            clearLog();
+            jobs.start("Playing " + entry.name, "play", entry.id, command, [this](JobResult) { endArchive(); });
+        });
+    }
+
+    void prepareGameRuntime(Game entry)
+    {
+        requireIdle();
+        openPage(3);
+        const auto runtime = library.runtime;
+        withArchive(entry, [this, entry, runtime](const QString& mount) {
+            clearLog();
+            jobs.work("Preparing " + entry.name, "prepare", entry.id, [entry, runtime, mount](const Write& publish) {
+                prepareGame(entry, runtime, publish, mount);
+            }, [this, entry](JobResult result) {
+                endArchive();
+                if (result.code)
+                    return;
+                if (auto* updated = library.find(entry.id)) {
+                    const auto data = readMetadata(QDir(updated->directory).filePath("app0"));
+                    if (updated->titleId.isEmpty()) updated->titleId = data.titleId;
+                    if (updated->version.isEmpty()) updated->version = data.version;
+                    safe([this] { library.save(); });
+                }
+                filterGames();
+                openPage(0);
+                renderGame();
+            });
+        });
+    }
+
+    void refreshGameLibraries()
+    {
+        requireIdle();
+        const auto entry = selection();
+        if (QMessageBox::question(&owner, "Refresh runtime libraries",
+            "Install the configured AnyKyty libraries for this game? The previous libraries are saved in a backup folder.") != QMessageBox::Yes)
+            return;
+        const auto runtime = library.runtime;
+        clearLog();
+        openPage(3);
+        jobs.work("Refreshing libraries for " + entry.name, "libraries", entry.id,
+                  [entry, runtime](const Write& publish) { refreshLibraries(entry, runtime, publish); });
+    }
+
+    void cook(Game entry, int seconds, bool modules)
+    {
+        requireIdle();
+        auto command = cookCommand(entry, library.runtime, seconds, modules);
+        clearLog();
+        cookMarker = QDir(library.directory).filePath("cook-stop-" + newId());
+        command.environment.insert("KYTY_PRECACHE_STOP_MARKER", cookMarker);
+        cookState.start(entry.id, seconds);
+        jobs.start("Precooking " + entry.name, "cook", entry.id, command, [this](JobResult result) {
+            QFile::remove(cookMarker);
+            cookMarker.clear();
+            cookState.finish(result);
+            renderProgress();
+        });
+    }
+
+    void stopCooking()
+    {
+        if (cookMarker.isEmpty() || !cookState.structured)
+            return;
+        QFile marker(cookMarker);
+        if (!marker.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+            throw std::runtime_error(marker.errorString().toUtf8().constData());
+        stopCook->setEnabled(false);
+    }
+
+    void importRecipe(bool folder)
+    {
+        requireIdle();
+        const auto entry = selection();
+        auto input = folder ? QFileDialog::getExistingDirectory(&owner, "Choose recipe directory") :
+            QFileDialog::getOpenFileName(&owner, "Choose recipe ZIP", {}, "Recipe archives (*.zip)");
+        if (input.isEmpty())
+            return;
+        clearLog();
+        openPage(3);
+        jobs.work("Importing recipes for " + entry.name, "recipes", entry.id,
+                  [entry, input](const Write& publish) { importRecipes(entry, input, publish); });
+    }
+
+    void auditLast()
+    {
+        requireIdle();
+        const auto entry = selection();
+        const auto source = lastRun(entry);
+        if (!source.exists())
+            throw std::runtime_error("There is no captured run for this game.");
+        clearLog();
+        jobs.work("Auditing " + entry.name, "audit", entry.id, [source](const Write& publish) {
+            publish(QString::fromUtf8(QJsonDocument(auditLog(source.absoluteFilePath())).toJson(QJsonDocument::Indented)).trimmed());
+        });
+    }
+
+    void checkUpstream(bool remote, bool advance)
+    {
+        requireIdle();
+        const auto runtime = library.runtime;
+        auto next = std::make_shared<Snapshot>();
+        clearLog();
+        const auto label = advance ? "Updating " + runtime.upstreamBranch :
+                           remote ? "Checking " + runtime.upstreamBranch : QStringLiteral("Reading checkout");
+        jobs.work(label, "upstream", {},
+                  [runtime, remote, advance, next](const Write& publish) { *next = inspectCheckout(runtime, remote, advance, publish); },
+                  [this, next](JobResult result) {
+            if (!result.code) { upstreamState = *next; renderUpstream(); controls(); }
+        });
+    }
+
+    void cloneSource()
+    {
+        requireIdle();
+        bool accepted = false;
+        const auto sourceBranch = QInputDialog::getItem(&owner, "Clone AnyKyty", "Branch",
+            {branch, "arch/30fps", "exp/shader-model"}, 0, true, &accepted).trimmed();
+        if (!accepted)
+            return;
+        if (sourceBranch.isEmpty())
+            throw std::runtime_error("Choose or enter a branch name.");
+        const auto destination = QFileDialog::getSaveFileName(&owner, "Name the new " + sourceBranch + " checkout");
+        if (destination.isEmpty())
+            return;
+        clearLog();
+        openPage(3);
+        auto created = std::make_shared<QString>();
+        jobs.work("Cloning " + sourceBranch, "clone", {}, [destination, sourceBranch, created](const Write& publish) {
+            *created = cloneCheckout(destination, publish, sourceBranch);
+        }, [this, sourceBranch, created](JobResult result) {
+            if (result.code)
+                return;
+            library.runtime.checkout = *created;
+            library.runtime.upstreamBranch = sourceBranch;
+            library.runtime.buildDir.clear();
+            upstreamState.reset();
+            safe([this] { library.save(); checkUpstream(false, false); });
+        });
+    }
+
+    void buildSource()
+    {
+        requireIdle();
+        clearLog();
+        openPage(3);
+        const auto runtime = library.runtime;
+        jobs.work("Building " + runtime.upstreamBranch, "build", {},
+                  [runtime](const Write& publish) { buildRuntime(runtime, publish); });
+    }
+
+    QJsonObject dispatch(const QJsonObject& order)
+    {
+        const auto request = order.value("action").toString();
+        const auto answer = [](QJsonValue value) { return QJsonObject{{"result", std::move(value)}}; };
+        const auto status = [this] {
+            auto state = jobs.status();
+            state.insert("busy", busy());
+            state.insert("archive_active", archiveProcess != nullptr);
+            if (archiveProcess && !jobs.busy()) {
+                state.insert("job", archiveStopping ? "unmount" : "mount");
+                state.insert("game_id", archiveGame);
+                state.insert("name", archiveStopping ? "Releasing App0" : "Opening the local game archive");
+                if (!archiveStopping) {
+                    state.insert("exit_code", QJsonValue::Null);
+                    state.insert("crashed", false);
+                    state.insert("log", QJsonValue::Null);
+                }
+            }
+            if (cookState.clock.isValid())
+                state.insert("cook", QJsonObject{{"game_id", cookState.gameId}, {"status", cookState.status},
+                    {"processed", cookState.done()}, {"total", cookState.total() ? QJsonValue(cookState.total()) : QJsonValue(QJsonValue::Null)},
+                    {"failures", cookState.failures}, {"missing_code", cookState.missing}});
+            return state;
+        };
+        if (request == "status")
+            return answer(status());
+        if (request == "games") {
+            QJsonArray rows;
+            for (const auto& entry : library.games) {
+                rows.append(QJsonObject{{"id", entry.id}, {"name", entry.name}, {"title_id", entry.titleId},
+                    {"content_version", entry.version}, {"ready", QFileInfo(entry.binary()).isFile()}});
+            }
+            return answer(rows);
+        }
+        if (request == "recent-log")
+            return answer(QJsonArray::fromStringList(jobs.tail.mid(std::max<qsizetype>(0, jobs.tail.size() - 80))));
+        if (request == "close-game") {
+            jobs.closeGame();
+            return answer(status());
+        }
+        if (request == "stop-cook") {
+            if (!jobs.busy() || jobs.kind != "cook" || !cookState.structured)
+                throw std::runtime_error("There is no running precook with save-and-stop support.");
+            stopCooking();
+            return answer(status());
+        }
+        if (request != "prepare" && request != "launch" && request != "cook")
+            throw std::runtime_error("Unknown launcher action.");
+        const auto* entry = library.find(order.value("game_id").toString());
+        if (!entry)
+            throw std::runtime_error("Unknown game ID.");
+        if (request == "prepare")
+            prepareGameRuntime(*entry);
+        else if (request == "launch")
+            launch(*entry);
+        else {
+            const auto duration = order.value("seconds");
+            const auto modules = order.value("modules_only");
+            const int seconds = duration.isUndefined() ? 3600 : duration.toInt(-1);
+            if (seconds < 3 || seconds > 86400 || (!modules.isUndefined() && !modules.isBool()))
+                throw std::runtime_error("Expected seconds from 3 to 86400 and boolean modules_only.");
+            cook(*entry, seconds, modules.toBool());
+        }
+        return answer(status());
+    }
+};
+
+Window::Window(const QString& directory) : impl_(std::make_unique<Impl>(*this, directory)) {}
+Window::~Window() = default;
+
+bool Window::versionCheckEnabled() const
+{
+    return impl_->prefs.value(versionCheckSetting, true).toBool();
+}
+
+void Window::closeEvent(QCloseEvent* event)
+{
+    if (impl_->jobs.busy()) {
+        statusBar()->showMessage("Finish the running job before closing the launcher.");
+        event->ignore();
+    } else if (impl_->archiveProcess) {
+        impl_->endArchive();
+        statusBar()->showMessage("Waiting for the local archive to unmount.");
+        event->ignore();
+    } else {
+        impl_->prefs.setValue("library_overview", impl_->shelfVisible);
+        impl_->prefs.setValue("window_geometry", saveGeometry());
+        QMainWindow::closeEvent(event);
+    }
+}
+
+} // namespace launcher
