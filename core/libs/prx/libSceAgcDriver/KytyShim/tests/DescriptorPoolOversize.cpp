@@ -13,18 +13,8 @@
 
 namespace Libs::Graphics {
 
-struct PipelineCacheTestAccess {
-	static bool Fits(const vk::PhysicalDeviceLimits& limits,
-	                 std::span<const ShaderModule* const> stages) {
-		return !SampledDescriptorsOverrun(stages, SampledDescriptorLimits {.plain = limits}).has_value();
-	}
-};
-
-}
-
-namespace Libs::Graphics {
-
 struct DescriptorPoolOversizeTestAccess {
+	static vk::DescriptorPool CurrentPool(const DescriptorHeap& heap) { return heap.m_current_pool.pool; }
 	static size_t OneShots(const DescriptorHeap& heap) { return heap.m_one_shot_pools.size(); }
 	static uint64_t LastOneShotTick(const DescriptorHeap& heap) { return heap.m_one_shot_pools.back().second; }
 #if defined(ANYPS5_KYTY)
@@ -119,7 +109,7 @@ bool BudgetFits(const vk::PhysicalDeviceLimits& limits, uint32_t count) {
 	module.info.bindings.descriptor_counts[Libs::Graphics::ShaderRecompiler::IR::FirstImageBinding] = count;
 	module.info.bindings.descriptor_counts[static_cast<size_t>(Libs::Graphics::ShaderRecompiler::IR::DescriptorBindingKind::Buffers)] = 1;
 	const std::array<const Libs::Graphics::ShaderModule*, 1> stages {&module};
-	return Libs::Graphics::PipelineCacheTestAccess::Fits(limits, stages);
+	return !SampledDescriptorsOverrun(stages, SampledDescriptorLimits {.plain = limits}).has_value();
 }
 
 int TestBudget() {
@@ -160,6 +150,47 @@ int TestBudget() {
 	return 0;
 }
 
+bool CheckCompletedPoolReuse(GraphicContext& graphics) {
+	const std::array bindings {vk::DescriptorSetLayoutBinding {
+	    .binding = 0, .descriptorType = vk::DescriptorType::eUniformTexelBuffer,
+	    .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}};
+	const vk::DescriptorSetLayoutCreateInfo info {.bindingCount = 1, .pBindings = bindings.data()};
+	vk::DescriptorSetLayout layout;
+	if (graphics.device.createDescriptorSetLayout(&info, nullptr, &layout) != vk::Result::eSuccess) return false;
+	DescriptorHeap::RegisterLayout(layout, bindings);
+	bool passed = true;
+	{
+		MasterSemaphore master(graphics);
+		DescriptorHeap heap(graphics, master);
+		const auto signal = [&](uint64_t tick) {
+			const vk::SemaphoreSignalInfo signal_info {.semaphore = master.Handle(), .value = tick};
+			if (graphics.device.signalSemaphore(&signal_info) != vk::Result::eSuccess) {
+				std::fputs("kyty_shim_descriptor_pool_oversize: FAILED to signal test timeline\n", stderr);
+				std::exit(EXIT_FAILURE);
+			}
+		};
+		if (!heap.Commit(layout)) passed = false;
+		const auto first_pool = DescriptorPoolOversizeTestAccess::CurrentPool(heap);
+		const auto initial = MemoryTelemetry::live_objects<vk::DescriptorPool>.load();
+		signal(master.NextTick());
+		master.Refresh();
+		for (unsigned i = 1; i < 8; ++i) {
+			if (!heap.Commit(layout)) passed = false;
+		}
+		const auto before = MemoryTelemetry::live_objects<vk::DescriptorPool>.load();
+		passed = passed && before == initial + 1 && DescriptorPoolOversizeTestAccess::CurrentPool(heap) != first_pool;
+		signal(master.NextTick());
+		if (!heap.Commit(layout)) passed = false;
+		const auto after = MemoryTelemetry::live_objects<vk::DescriptorPool>.load();
+		std::printf("completed_pool_reuse live_before=%llu live_after=%llu\n",
+		            static_cast<unsigned long long>(before), static_cast<unsigned long long>(after));
+		passed = passed && before == after && DescriptorPoolOversizeTestAccess::CurrentPool(heap) == first_pool;
+		signal(master.CurrentTick());
+	}
+	graphics.device.destroyDescriptorSetLayout(layout, nullptr);
+	return passed;
+}
+
 bool RequireVulkan() {
 	const char* value = std::getenv("ANYPS5_REQUIRE_VULKAN");
 	return value != nullptr && value[0] != '\0' && value[0] != '0';
@@ -172,12 +203,17 @@ int SkipOrFail(const char* reason) {
 
 }
 
-int main(int argc, char** argv) {
+extern "C" int RunKytyDescriptorPoolOversizeTest(int argc, char** argv) {
 	if (argc == 2 && std::strcmp(argv[1], "budget") == 0) return TestBudget();
 	if (argc != 1) return 1;
 	KytyShimTests::TestVulkanDevice vulkan;
 	if (const char* reason = vulkan.Initialize(); reason != nullptr) {
 		return SkipOrFail(reason);
+	}
+
+	if (!CheckCompletedPoolReuse(vulkan.graphics)) {
+		std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED to reuse a completed compatible pool\n");
+		return 1;
 	}
 
 	const auto& limits = vulkan.graphics.GetPhysicalDeviceProperties().limits;

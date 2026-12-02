@@ -2191,17 +2191,10 @@ set_tests_properties(kyty_shim_hw_oracle_rows PROPERTIES TIMEOUT 60 SKIP_RETURN_
         PASS_REGULAR_EXPRESSION "kyty_shim_hw_oracle_rows: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
 if(NOT ANYPS5_KYTY_DLL)
-add_test_executable(kyty_shim_descriptor_pool_oversize_tests
-        ${CMAKE_CURRENT_SOURCE_DIR}/DescriptorPoolOversize.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
-target_include_directories(kyty_shim_descriptor_pool_oversize_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/DescriptorPoolOversize.cpp)
+add_test_executable(kyty_shim_descriptor_pool_oversize_tests ${CMAKE_CURRENT_SOURCE_DIR}/DescriptorPoolOversizeMain.cpp)
 configure_host_test_executable(kyty_shim_descriptor_pool_oversize_tests)
-if(MINGW)
-    target_link_libraries(kyty_shim_descriptor_pool_oversize_tests PRIVATE stdc++ gcc_eh)
-endif()
-target_link_libraries(kyty_shim_descriptor_pool_oversize_tests PRIVATE
-        "$<TARGET_GENEX_EVAL:kyty_shim_descriptor_pool_oversize_tests,$<TARGET_PROPERTY:Kyty::gpu,INTERFACE_LINK_LIBRARIES>>"
-        Kyty::gpu libkernel libc)
+target_link_libraries(kyty_shim_descriptor_pool_oversize_tests PRIVATE libSceAgcDriver)
 add_test(NAME kyty_shim_descriptor_pool_oversize COMMAND kyty_shim_descriptor_pool_oversize_tests)
 set_tests_properties(kyty_shim_descriptor_pool_oversize PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
 add_test_executable(kyty_shim_runtime_table_pools_tests
@@ -2219,6 +2212,10 @@ add_test(NAME kyty_shim_runtime_table_pools COMMAND kyty_shim_runtime_table_pool
 set_tests_properties(kyty_shim_runtime_table_pools PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_runtime_table_pools: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 add_test(NAME kyty_shim_descriptor_pool_budget COMMAND kyty_shim_descriptor_pool_oversize_tests budget)
+if(WIN32)
+    set_property(TEST kyty_shim_descriptor_pool_oversize kyty_shim_descriptor_pool_budget APPEND PROPERTY
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+endif()
 set_tests_properties(kyty_shim_descriptor_pool_budget PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "kyty_shim_descriptor_pool_budget: ok"
         FAIL_REGULAR_EXPRESSION "FAILED")
