@@ -787,6 +787,8 @@ private:
 	bool                          m_driver_cache_dirty = false;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_native_graphics_pipelines;
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_restored_graphics_records;
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_restored_native_graphics_records;
 	struct ForegroundPipeline {
 		Pipeline    pipeline;
 		const char* route = nullptr;

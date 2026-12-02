@@ -1095,7 +1095,7 @@ void PipelineCache::StoreTableModule(const ProgramKey& key, uint32_t cursor, con
 }
 
 void PipelineCache::StorePipeline(const GraphicsPipelineKey& key) {
-	if (!m_store) {
+	if (!m_store || m_restored_graphics_records.contains(key)) {
 		return;
 	}
 	std::vector<uint8_t> record;
@@ -1106,7 +1106,7 @@ void PipelineCache::StorePipeline(const GraphicsPipelineKey& key) {
 
 void PipelineCache::StoreNativePipeline(const GraphicsPipelineKey& key,
                                         const std::array<const ShaderModule*, 4>& stages) {
-	if (!m_store || !ValidNativeGraphicsStages(key, stages)) return;
+	if (!m_store || m_restored_native_graphics_records.contains(key) || !ValidNativeGraphicsStages(key, stages)) return;
 	std::vector<uint8_t> record;
 	if (EncodePipelineRecord(key, true, record)) {
 		m_store.Append(std::move(record));

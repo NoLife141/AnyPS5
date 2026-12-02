@@ -382,7 +382,8 @@ void printVulkanDiagnostics(std::string_view log) {
 int main(int argc, char** argv) {
     try {
         const bool restored = argc == 3 && std::string_view(argv[2]) == "--restored";
-        if (argc != 2 && !restored) throw std::runtime_error("usage: kyty_shim_depth_target_alias_tests <agc_frame_replay> [--restored]");
+        const bool on_demand = argc == 3 && std::string_view(argv[2]) == "--on-demand";
+        if (argc != 2 && !restored && !on_demand) throw std::runtime_error("usage: kyty_shim_depth_target_alias_tests <agc_frame_replay> [--restored|--on-demand]");
         if (restored && !KytyShim::ResolveShaderCacheEnabled(true, std::getenv("ANYPS5_NO_SHADER_CACHE"))) {
             std::cout << "kyty_shim_restored_graphics_wait requires the on-disk shader cache\n";
             return 77;
@@ -392,7 +393,7 @@ int main(int argc, char** argv) {
                           ("kyty-depth-target-alias-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(root);
         const bool vulkan_required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
-        if (restored) {
+        if (restored || on_demand) {
             const auto original = std::filesystem::current_path();
             std::filesystem::create_directories(root / "app0" / "sce_sys");
             std::ofstream(root / "app0" / "sce_sys" / "param.json") << "{\"titleId\":\"TEST00001\",\"appVersion\":\"01.00\"}\n";
@@ -403,17 +404,23 @@ int main(int argc, char** argv) {
                 printTail(seed.log);
                 return vulkan_required ? 1 : 77;
             }
-            const auto warm = replay(tool, root / "warm", Cases.front(), "--wait-manifest");
+            const auto store = root / "_PipelineCache" / "TEST00001.shaders";
+            const auto seeded_size = on_demand ? std::filesystem::file_size(store) : 0;
+            const auto warm = replay(tool, root / "warm", Cases.front(), on_demand ? "" : "--wait-manifest");
             printVulkanDiagnostics(warm.log);
             std::filesystem::current_path(original);
-            if (!warm.completed || warm.frame != seed.frame ||
-                warm.log.find("pipeline handles to resolve") == std::string::npos ||
-                warm.log.find(", 0 pipeline handles to resolve") != std::string::npos) {
+            const bool restored_draws = on_demand
+                ? seeded_size != 0 && std::filesystem::file_size(store) == seeded_size &&
+                      warm.log.find("shader-store bytes for on-demand pipelines, deferred ") != std::string::npos &&
+                      warm.log.find("deferred 0 graphics layouts") == std::string::npos
+                : warm.log.find("pipeline handles to resolve") != std::string::npos &&
+                      warm.log.find(", 0 pipeline handles to resolve") == std::string::npos;
+            if (!warm.completed || warm.frame != seed.frame || !restored_draws) {
                 printTail(warm.log);
                 return 1;
             }
             std::filesystem::remove_all(root);
-            std::cout << "kyty_shim_restored_graphics_wait: ok\n";
+            std::cout << (on_demand ? "kyty_shim_on_demand_graphics_store: ok\n" : "kyty_shim_restored_graphics_wait: ok\n");
             return 0;
         }
         std::string control_frame;

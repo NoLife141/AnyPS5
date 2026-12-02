@@ -152,6 +152,8 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "Shader cache: restored {} shader-store bytes for on-demand pipelines, deferred {} graphics layouts\n",
 		    kept, m_graphics_pipelines.size() + m_native_graphics_pipelines.size()));
+		for (const auto& key: m_graphics_pipelines | std::views::keys) m_restored_graphics_records.insert(key);
+		for (const auto& key: m_native_graphics_pipelines | std::views::keys) m_restored_native_graphics_records.insert(key);
 		m_graphics_pipelines.clear();
 		m_native_graphics_pipelines.clear();
 		return;
