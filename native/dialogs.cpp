@@ -16,6 +16,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QStyle>
 #include <QTabWidget>
 #include <QUrl>
 
@@ -62,8 +63,10 @@ QFormLayout* tab(QTabWidget* notebook, const QString& name)
 {
     auto* widget = new QWidget;
     auto* layout = new QFormLayout(widget);
+    layout->setContentsMargins(18, 18, 18, 18);
     layout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    layout->setVerticalSpacing(9);
+    layout->setHorizontalSpacing(18);
+    layout->setVerticalSpacing(12);
     notebook->addTab(widget, name);
     return layout;
 }
@@ -79,7 +82,10 @@ QPlainTextEdit* lines(const QString& content, const QString& hint, int height = 
 QDialogButtonBox* controls(QDialog& dialog)
 {
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
-    buttons->button(QDialogButtonBox::Save)->setObjectName("primary");
+    auto* save = buttons->button(QDialogButtonBox::Save);
+    save->setObjectName("primary");
+    save->style()->unpolish(save);
+    save->style()->polish(save);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     return buttons;
 }
@@ -101,7 +107,8 @@ std::optional<Game> editGameDialog(QWidget* parent, const Game* current, const Q
     dialog.setWindowTitle(current ? "Edit game" : "Add a game");
     dialog.resize(725, 525);
     auto* body = new QVBoxLayout(&dialog);
-    body->setContentsMargins(18, 16, 18, 15);
+    body->setContentsMargins(18, 18, 18, 18);
+    body->setSpacing(12);
     body->addWidget(text(dialog.windowTitle(), "heading"));
     auto* notebook = new QTabWidget;
     body->addWidget(notebook, 1);
@@ -288,9 +295,11 @@ std::optional<bool> editLauncherDialog(QWidget* parent, const QString& profileDi
     QDialog dialog(parent);
     dialog.setWindowTitle("Launcher setup");
     auto* body = new QVBoxLayout(&dialog);
-    body->setContentsMargins(18, 16, 18, 15);
-    body->setSpacing(10);
+    body->setContentsMargins(18, 18, 18, 18);
+    body->setSpacing(12);
     auto* form = new QFormLayout;
+    form->setHorizontalSpacing(18);
+    form->setVerticalSpacing(12);
     body->addLayout(form);
     auto* profileRow = new QWidget;
     auto* profileLayout = new QHBoxLayout(profileRow);
@@ -314,15 +323,19 @@ std::optional<bool> editLauncherDialog(QWidget* parent, const QString& profileDi
     updates->setObjectName("checkForUpdates");
     updates->setChecked(checkForUpdates);
     body->addWidget(updates);
-    body->addWidget(text(QString("Off unless you turn it on. When on, the launcher sends one HTTPS GET request for %1 at each start. "
-                                 "Its only headers are Accept: text/plain, Accept-Encoding, Accept-Language: en-US, "
-                                 "Cache-Control and Pragma: no-cache, and User-Agent: Mozilla/5.0. GitHub sees your IP address. "
-                                 "Nothing about your games, files or PC is sent, and the launcher sends nothing else over the network.")
-                             .arg(QString::fromLatin1(build::updateVersionUrl)), "muted", true));
+    auto* note = text(QString("Off unless you turn it on. When on, the launcher sends one HTTPS GET request for %1 at each start. "
+                              "Its only headers are Accept: text/plain, Accept-Encoding, Accept-Language: en-US, "
+                              "Cache-Control and Pragma: no-cache, and User-Agent: Mozilla/5.0. GitHub sees your IP address. "
+                              "Nothing about your games, files or PC is sent, and the launcher sends nothing else over the network.")
+                          .arg(QString::fromLatin1(build::updateVersionUrl)), "muted", true);
+    note->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    body->addWidget(note);
     auto* buttons = controls(dialog);
     body->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    dialog.resize(565, dialog.sizeHint().height());
+    dialog.setMinimumWidth(565);
+    const int neededHeight = body->hasHeightForWidth() ? body->totalHeightForWidth(565) : dialog.sizeHint().height();
+    dialog.resize(565, qMax(dialog.sizeHint().height(), neededHeight));
     if (dialog.exec() != QDialog::Accepted)
         return {};
     return updates->isChecked();
@@ -334,12 +347,14 @@ std::optional<Runtime> editRuntimeDialog(QWidget* parent, const Runtime& current
     dialog.setWindowTitle("Runtime setup");
     dialog.resize(698, 400);
     auto* body = new QVBoxLayout(&dialog);
-    body->setContentsMargins(18, 16, 18, 15);
+    body->setContentsMargins(18, 18, 18, 18);
+    body->setSpacing(12);
     body->addWidget(text("Runtime setup", "heading"));
     body->addWidget(text("Choose your AnyKyty build folder. The launcher finds the source checkout, the relinker, the libraries "
                          "and the precook tools from it. The other fields override what it finds.", "muted", true));
     auto* form = new QFormLayout;
-    form->setVerticalSpacing(9);
+    form->setHorizontalSpacing(18);
+    form->setVerticalSpacing(12);
     body->addLayout(form, 1);
     auto* build = new PathField(current.buildDir, Kind::Folder);
     auto* checkout = new PathField(current.checkout, Kind::Folder);
@@ -385,13 +400,14 @@ std::optional<FirstRun> firstRunDialog(QWidget* parent)
     dialog.setWindowTitle("Welcome");
     dialog.resize(640, 300);
     auto* body = new QVBoxLayout(&dialog);
-    body->setContentsMargins(18, 16, 18, 15);
-    body->setSpacing(10);
+    body->setContentsMargins(18, 18, 18, 18);
+    body->setSpacing(12);
     body->addWidget(text("Set up AnyKyty", "heading"));
     body->addWidget(text("Choose two folders. The launcher finds the rest: the source checkout and its tools from the build, "
                          "the executable, the data folder and the title ID from the game.", "muted", true));
     auto* form = new QFormLayout;
-    form->setVerticalSpacing(9);
+    form->setHorizontalSpacing(18);
+    form->setVerticalSpacing(12);
     body->addLayout(form);
     auto* build = new PathField({}, Kind::Folder);
     build->line->setPlaceholderText("the folder you built AnyKyty in");
@@ -447,8 +463,11 @@ std::optional<FirstRun> firstRunDialog(QWidget* parent)
                 found->setText(problem);
         });
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    buttons->button(QDialogButtonBox::Ok)->setText("Continue");
-    buttons->button(QDialogButtonBox::Ok)->setObjectName("primary");
+    auto* ok = buttons->button(QDialogButtonBox::Ok);
+    ok->setText("Continue");
+    ok->setObjectName("primary");
+    ok->style()->unpolish(ok);
+    ok->style()->polish(ok);
     buttons->button(QDialogButtonBox::Cancel)->setText("Later");
     body->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);

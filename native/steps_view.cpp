@@ -140,7 +140,7 @@ void PhaseIcon::paintEvent(QPaintEvent*)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
     const QRectF box = QRectF(rect()).adjusted(2, 2, -2, -2);
-    const QColor dark("#09090B");
+    const QColor dark("#19191E");
     switch (state_) {
     case PhaseState::Done: {
         painter.setPen(Qt::NoPen);
@@ -157,7 +157,7 @@ void PhaseIcon::paintEvent(QPaintEvent*)
     }
     case PhaseState::Working: {
         const auto ring = box.adjusted(1.5, 1.5, -1.5, -1.5);
-        painter.setPen(QPen(QColor("#27272F"), 3));
+        painter.setPen(QPen(QColor(255, 255, 255, 28), 3));
         painter.drawEllipse(ring);
         painter.setPen(QPen(QColor("#818CF8"), 3, Qt::SolidLine, Qt::RoundCap));
         painter.drawArc(ring, (90 - angle_) * 16, -110 * 16);
@@ -185,7 +185,7 @@ void PhaseIcon::paintEvent(QPaintEvent*)
         break;
     }
     case PhaseState::Waiting:
-        painter.setPen(QPen(QColor("#52525B"), 2));
+        painter.setPen(QPen(QColor(255, 255, 255, 70), 2));
         painter.drawEllipse(box.adjusted(1, 1, -1, -1));
         break;
     }
@@ -195,9 +195,10 @@ StepsView::StepsView(QWidget* parent) : QWidget(parent)
 {
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(12);
 
     const auto status = panel();
+    status.body->setSpacing(6);
     name_ = loose(text({}, "panelTitle", true));
     status.header->addWidget(name_, 1);
     origin_ = text({}, "muted");
@@ -224,10 +225,11 @@ StepsView::StepsView(QWidget* parent) : QWidget(parent)
 
     const auto steps = panel();
     simple_ = steps.widget;
-    steps.body->setSpacing(14);
+    steps.body->setContentsMargins(18, 18, 18, 18);
+    steps.body->setSpacing(12);
     for (auto& row : phases_) {
         auto* line = new QHBoxLayout;
-        line->setSpacing(14);
+        line->setSpacing(12);
         row.icon = new PhaseIcon;
         line->addWidget(row.icon, 0, Qt::AlignTop);
         auto* words = new QVBoxLayout;
@@ -250,8 +252,8 @@ StepsView::StepsView(QWidget* parent) : QWidget(parent)
 
     auto* table = new QWidget;
     auto* tableBody = new QVBoxLayout(table);
-    tableBody->setContentsMargins(14, 14, 14, 12);
-    tableBody->setSpacing(9);
+    tableBody->setContentsMargins(12, 12, 12, 12);
+    tableBody->setSpacing(12);
     list_ = new QTreeWidget;
     list_->setObjectName("steps");
     list_->setColumnCount(5);
@@ -309,10 +311,10 @@ StepsView::StepsView(QWidget* parent) : QWidget(parent)
 
     auto* output = new QWidget;
     auto* outputBody = new QVBoxLayout(output);
-    outputBody->setContentsMargins(14, 12, 14, 14);
-    outputBody->setSpacing(9);
+    outputBody->setContentsMargins(12, 12, 12, 12);
+    outputBody->setSpacing(12);
     auto* outputHeader = new QHBoxLayout;
-    outputHeader->setSpacing(10);
+    outputHeader->setSpacing(12);
     logTitle_ = new Elided("panelTitle");
     logTitle_->setFull("No step has written a log yet");
     outputHeader->addWidget(logTitle_, 1);
@@ -339,14 +341,14 @@ StepsView::StepsView(QWidget* parent) : QWidget(parent)
 
     auto* info = new QWidget;
     auto* infoBody = new QVBoxLayout(info);
-    infoBody->setContentsMargins(14, 14, 14, 14);
+    infoBody->setContentsMargins(18, 12, 18, 12);
     infoBody->setSpacing(12);
     banner_ = loose(text({}, "notice", true));
     banner_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     infoBody->addWidget(banner_);
     facts_ = new QGridLayout;
     facts_->setHorizontalSpacing(18);
-    facts_->setVerticalSpacing(8);
+    facts_->setVerticalSpacing(6);
     facts_->setColumnStretch(1, 1);
     infoBody->addLayout(facts_);
     noFacts_ = text("Choose a game to see where its shaders are kept.", "muted", true);

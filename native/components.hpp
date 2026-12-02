@@ -38,10 +38,10 @@ inline Panel panel(const QString& title = {})
     auto* widget = new QFrame;
     widget->setObjectName("card");
     auto* body = new QVBoxLayout(widget);
-    body->setContentsMargins(17, 14, 17, 15);
-    body->setSpacing(9);
+    body->setContentsMargins(18, 12, 18, 12);
+    body->setSpacing(12);
     auto* header = new QHBoxLayout;
-    header->setSpacing(10);
+    header->setSpacing(12);
     if (!title.isEmpty())
         header->addWidget(text(title, "panelTitle"), 1);
     body->addLayout(header);

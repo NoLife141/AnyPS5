@@ -8,6 +8,7 @@
 #include "jobs.hpp"
 #include "precook.hpp"
 #include "steps_view.hpp"
+#include "window_chrome.hpp"
 
 #include <QAction>
 #include <QButtonGroup>
@@ -65,7 +66,7 @@ class LauncherMark : public QWidget
 public:
     LauncherMark()
     {
-        setFixedSize(32, 32);
+        setFixedSize(28, 28);
         setAccessibleName("AnyPS5");
     }
 
@@ -134,7 +135,7 @@ QPixmap artwork(const QString& path)
 void crop(QPainter& painter, const QRectF& rect, const QPixmap& image)
 {
     if (image.isNull()) {
-        painter.fillRect(rect, QColor("#18181F"));
+        painter.fillRect(rect, QColor("#23232A"));
         return;
     }
     const auto scale = std::max(rect.width() / image.width(), rect.height() / image.height());
@@ -166,12 +167,12 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing);
         const auto edges = QRectF(rect()).adjusted(.5, .5, -.5, -.5);
         QPainterPath shape;
-        shape.addRoundedRect(edges, 8, 8);
+        shape.addRoundedRect(edges, 12, 12);
         painter.setClipPath(shape);
         crop(painter, edges, image_);
-        painter.fillRect(edges, QColor(9, 9, 11, 75));
+        painter.fillRect(edges, QColor(12, 12, 16, 80));
         painter.setClipping(false);
-        painter.setPen(QColor("#27272F"));
+        painter.setPen(QColor(255, 255, 255, 20));
         painter.drawPath(shape);
     }
 
@@ -198,12 +199,12 @@ public:
         painter->setRenderHint(QPainter::Antialiasing);
         const auto rect = QRectF(option.rect).adjusted(.5, .5, -.5, -.5);
         const bool highlighted = option.state & (QStyle::State_Selected | QStyle::State_MouseOver);
-        painter->setPen(QColor(highlighted ? "#818CF8" : "#27272F"));
-        painter->setBrush(QColor(highlighted ? "#22222B" : "#18181F"));
-        painter->drawRoundedRect(rect, 7, 7);
+        painter->setPen(highlighted ? QColor(255, 255, 255, 48) : QColor(255, 255, 255, 18));
+        painter->setBrush(QColor(highlighted ? "#2B2B34" : "#23232A"));
+        painter->drawRoundedRect(rect, 12, 12);
         const auto area = rect.adjusted(6, 6, -6, -54);
         QPainterPath clipping;
-        clipping.addRoundedRect(area, 4, 4);
+        clipping.addRoundedRect(area, 8, 8);
         painter->setClipPath(clipping);
         if (!image.isNull())
             crop(*painter, area, image);
@@ -214,7 +215,7 @@ public:
         title.setPixelSize(15);
         title.setWeight(QFont::DemiBold);
         painter->setFont(title);
-        painter->setPen(QColor("#F4F4F5"));
+        painter->setPen(QColor("#F4F4F6"));
         const auto shortName = QFontMetrics(title).elidedText(name, Qt::ElideRight, qRound(rect.width() - 24));
         painter->drawText(QRectF(rect.x() + 12, rect.bottom() - 47, rect.width() - 24, 21),
                           Qt::AlignVCenter, shortName);
@@ -231,7 +232,7 @@ private:
     static void placeholder(QPainter& painter, const QRectF& area, const QString& name, QFont title)
     {
         constexpr std::array<std::array<const char*, 2>, 4> colors{{
-            {"#22222B", "#818CF8"}, {"#22222B", "#A1A1AA"}, {"#18181F", "#F4F4F5"}, {"#18181F", "#818CF8"}
+            {"#2A2A34", "#818CF8"}, {"#2A2A34", "#A0A0AE"}, {"#23232A", "#F4F4F6"}, {"#23232A", "#818CF8"}
         }};
         unsigned value = 0;
         for (const QChar character : name.toCaseFolded())
@@ -375,6 +376,7 @@ struct Window::Impl
     QPushButton* force;
     QString cookHint;
     QString jobMessage;
+    std::unique_ptr<WindowChrome> chrome;
 
     explicit Impl(Window& window, const QString& directory)
         : owner(window), library(directory), jobs(directory, &window),
@@ -492,33 +494,39 @@ struct Window::Impl
 
     void makeShell()
     {
-        constexpr int railWidth = 218;
-        constexpr int railInset = 14;
-        constexpr int contentGutter = 22;
-        auto* canvas = new QWidget;
-        canvas->setObjectName("canvas");
-        canvas->setFocusPolicy(Qt::ClickFocus);
-        owner.setCentralWidget(canvas);
-        auto* shell = new QVBoxLayout(canvas);
+        constexpr int railWidth = 216;
+        constexpr int railInset = 12;
+        constexpr int contentGutter = 24;
+        auto* root = new QWidget;
+        root->setObjectName("shell");
+        root->setFocusPolicy(Qt::ClickFocus);
+        owner.setCentralWidget(root);
+        auto* shell = new QVBoxLayout(root);
         shell->setContentsMargins(0, 0, 0, 0);
         shell->setSpacing(0);
         auto* top = new QFrame;
         top->setObjectName("top");
-        top->setFixedHeight(52);
+        top->setFixedHeight(48);
         auto* topRow = new QHBoxLayout(top);
-        topRow->setContentsMargins(0, 0, contentGutter, 0);
-        topRow->setSpacing(contentGutter);
+        topRow->setContentsMargins(0, 0, 12, 0);
+        topRow->setSpacing(0);
         auto* identity = new QFrame;
         identity->setObjectName("topIdentity");
         identity->setFixedWidth(railWidth);
         auto* identityRow = new QHBoxLayout(identity);
         identityRow->setContentsMargins(railInset, 0, railInset, 0);
+        identityRow->setSpacing(6);
+        auto* leftControls = new QHBoxLayout;
+        leftControls->setContentsMargins(0, 0, 0, 0);
+        leftControls->setSpacing(6);
+        identityRow->addLayout(leftControls);
         identityRow->addWidget(new LauncherMark, 0, Qt::AlignVCenter);
         identityRow->addStretch();
         topRow->addWidget(identity);
+        topRow->addSpacing(contentGutter);
 
         auto* navigation = new QHBoxLayout;
-        navigation->setSpacing(4);
+        navigation->setSpacing(6);
         nav = new QButtonGroup(&owner);
         const std::array<QString, 4> names{"Library", "Shaders", "Upstream", "Activity"};
         for (int index = 0; index < static_cast<int>(names.size()); ++index) {
@@ -530,29 +538,33 @@ struct Window::Impl
         }
         topRow->addLayout(navigation);
         topRow->addStretch();
+        auto* rightControls = new QHBoxLayout;
+        rightControls->setContentsMargins(0, 0, 0, 0);
+        rightControls->setSpacing(6);
         auto* github = action({}, [] {
             if (!QDesktopServices::openUrl(QUrl(upstream)))
                 throw std::runtime_error("Could not open the upstream repository.");
         }, "repositoryLink");
         github->setIcon(QIcon(":/github-mark.png"));
-        github->setIconSize(QSize(24, 24));
-        github->setFixedSize(40, 40);
+        github->setIconSize(QSize(20, 20));
+        github->setFixedSize(32, 32);
         github->setAccessibleName("Open AnyPS5 on GitHub");
         github->setToolTip("Open AnyPS5 on GitHub");
         github->setFocusPolicy(Qt::TabFocus);
-        topRow->addWidget(github, 0, Qt::AlignVCenter);
+        rightControls->addWidget(github, 0, Qt::AlignVCenter);
+        topRow->addLayout(rightControls);
         shell->addWidget(top);
 
         auto* main = new QHBoxLayout;
-        main->setContentsMargins(0, 0, contentGutter, 0);
+        main->setContentsMargins(0, 0, 0, 0);
         main->setSpacing(contentGutter);
         shell->addLayout(main, 1);
         auto* rail = new QFrame;
         rail->setObjectName("rail");
         rail->setFixedWidth(railWidth);
         auto* side = new QVBoxLayout(rail);
-        side->setContentsMargins(railInset, 20, railInset, 13);
-        side->setSpacing(8);
+        side->setContentsMargins(railInset, 18, railInset, 12);
+        side->setSpacing(6);
         main->addWidget(rail);
         pages = new QStackedWidget;
         main->addWidget(pages, 1);
@@ -567,6 +579,7 @@ struct Window::Impl
         QObject::connect(search, &QLineEdit::textChanged, &owner, [this] { filterGames(); });
         auto* find = new QShortcut(QKeySequence::Find, &owner);
         QObject::connect(find, &QShortcut::activated, search, [this] { search->setFocus(); });
+        side->addSpacing(6);
         gameCount = text({}, "caption");
         side->addWidget(gameCount);
         gameList = new QListWidget;
@@ -580,12 +593,20 @@ struct Window::Impl
         };
         QObject::connect(gameList, &QListWidget::itemClicked, &owner, showGame);
         QObject::connect(gameList, &QListWidget::itemActivated, &owner, showGame);
+        auto* railDivider = new QFrame;
+        railDivider->setObjectName("railDivider");
+        side->addSpacing(6);
+        side->addWidget(railDivider);
+        side->addSpacing(6);
         addGame = action("Add a game…", [this] { addOrEdit(false); });
         side->addWidget(addGame);
         runtimeSetup = action("Runtime setup…", [this] { configureRuntime(); }, "runtimeSetup");
         side->addWidget(runtimeSetup);
         side->addWidget(action("Launcher setup…", [this] { configureLauncher(); }, "launcherSetup"));
-        canvas->setFocus(Qt::OtherFocusReason);
+#ifdef Q_OS_LINUX
+        chrome = std::make_unique<WindowChrome>(owner, *top, *leftControls, *rightControls);
+#endif
+        root->setFocus(Qt::OtherFocusReason);
     }
 
     Page page(const QString& title, bool scrolls = true)
@@ -593,17 +614,21 @@ struct Window::Impl
         auto* page = new QWidget;
         page->setObjectName("canvas");
         auto* content = new QVBoxLayout(page);
-        content->setContentsMargins(0, 18, 4, 12);
-        content->setSpacing(14);
-        auto* heading = new QHBoxLayout;
-        heading->setSpacing(9);
-        heading->addWidget(text(title, "heading"), 1);
-        content->addLayout(heading);
+        content->setContentsMargins(0, 18, 24, 12);
+        content->setSpacing(12);
+        auto* headingBar = new QWidget;
+        headingBar->setFixedHeight(36);
+        auto* heading = new QHBoxLayout(headingBar);
+        heading->setContentsMargins(0, 0, 0, 0);
+        heading->setSpacing(12);
+        heading->addWidget(text(title, "heading"), 1, Qt::AlignVCenter);
+        content->addWidget(headingBar);
         if (!scrolls) {
             pages->addWidget(page);
             return {content, heading};
         }
         auto* scroll = new QScrollArea;
+        scroll->setFrameShape(QFrame::NoFrame);
         scroll->setWidgetResizable(true);
         scroll->setWidget(page);
         pages->addWidget(scroll);
@@ -618,7 +643,7 @@ struct Window::Impl
         auto* collection = new QWidget;
         auto* collectionBody = new QVBoxLayout(collection);
         collectionBody->setContentsMargins(0, 0, 0, 0);
-        collectionBody->setSpacing(14);
+        collectionBody->setSpacing(12);
         shelf = new Shelf;
         collectionBody->addWidget(shelf, 1);
         const auto activateTile = [this](QListWidgetItem* entry) {
@@ -637,7 +662,8 @@ struct Window::Impl
         emptyLibrary = new Banner;
         emptyLibrary->setArt(":/artwork.png");
         auto* welcome = new QVBoxLayout(emptyLibrary);
-        welcome->setContentsMargins(22, 18, 22, 24);
+        welcome->setContentsMargins(24, 18, 24, 24);
+        welcome->setSpacing(12);
         welcome->addStretch();
         welcome->addWidget(text("Your library is empty", "heroTitle"));
         addFirst = action("Add a game…", [this] { addOrEdit(false); }, "primary");
@@ -651,17 +677,17 @@ struct Window::Impl
         auto* detail = new QWidget;
         auto* content = new QVBoxLayout(detail);
         content->setContentsMargins(0, 0, 0, 0);
-        content->setSpacing(14);
+        content->setSpacing(12);
         banner = new Banner;
         auto* artLayout = new QVBoxLayout(banner);
-        artLayout->setContentsMargins(14, 16, 22, 14);
+        artLayout->setContentsMargins(18, 18, 24, 18);
         artLayout->addStretch();
         bannerCaption = new QFrame;
         bannerCaption->setObjectName("heroCaption");
         bannerCaption->setMaximumWidth(590);
         auto* captions = new QVBoxLayout(bannerCaption);
-        captions->setContentsMargins(9, 3, 10, 7);
-        captions->setSpacing(2);
+        captions->setContentsMargins(12, 6, 12, 6);
+        captions->setSpacing(6);
         title = text({}, "heroTitle", true);
         identifiers = text({}, "heroMeta");
         captions->addWidget(title);
@@ -670,7 +696,7 @@ struct Window::Impl
         content->addWidget(banner);
 
         auto* actions = new QHBoxLayout;
-        actions->setSpacing(9);
+        actions->setSpacing(12);
         play = action("Play", [this] { launch(selection()); }, "primary");
         play->setMinimumWidth(132);
         prepare = action("Prepare runtime", [this] { prepareGameRuntime(selection()); }, "primary");
@@ -691,7 +717,7 @@ struct Window::Impl
         gameStatus = text({}, "muted", true);
         content->addWidget(gameStatus);
         auto* row = new QHBoxLayout;
-        row->setSpacing(14);
+        row->setSpacing(12);
         const auto files = panel("Game files");
         folder = text({}, "muted", true);
         source = text({}, "muted", true);
@@ -710,6 +736,7 @@ struct Window::Impl
         row->addWidget(data.widget, 1);
         content->addLayout(row);
         auto* last = new QHBoxLayout;
+        last->setSpacing(12);
         recent = text({}, "muted", true);
         recentLog = action("Open last game log", [this] { openLocal(lastRun(selection()).absoluteFilePath()); });
         last->addWidget(recent, 1);
@@ -1611,6 +1638,18 @@ void Window::closeEvent(QCloseEvent* event)
         impl_->prefs.setValue("window_geometry", saveGeometry());
         QMainWindow::closeEvent(event);
     }
+}
+
+void Window::paintEvent(QPaintEvent* event)
+{
+#ifdef Q_OS_LINUX
+    if (impl_ && impl_->chrome) {
+        QPainter painter(this);
+        impl_->chrome->paintBackdrop(painter);
+        return;
+    }
+#endif
+    QMainWindow::paintEvent(event);
 }
 
 } // namespace launcher

@@ -38,16 +38,18 @@ void appearance(QApplication& app)
     if (!families.isEmpty())
         app.setFont(QFont(families.front(), 10));
     auto palette = app.palette();
-    palette.setColor(QPalette::Window, QColor("#09090B"));
-    palette.setColor(QPalette::WindowText, QColor("#F4F4F5"));
-    palette.setColor(QPalette::Base, QColor("#111116"));
-    palette.setColor(QPalette::AlternateBase, QColor("#18181F"));
-    palette.setColor(QPalette::Text, QColor("#F4F4F5"));
-    palette.setColor(QPalette::PlaceholderText, QColor("#A1A1AA"));
-    palette.setColor(QPalette::Button, QColor("#18181F"));
-    palette.setColor(QPalette::ButtonText, QColor("#F4F4F5"));
+    palette.setColor(QPalette::Window, QColor("#19191E"));
+    palette.setColor(QPalette::WindowText, QColor("#F4F4F6"));
+    palette.setColor(QPalette::Base, QColor("#16161B"));
+    palette.setColor(QPalette::AlternateBase, QColor("#23232A"));
+    palette.setColor(QPalette::Text, QColor("#F4F4F6"));
+    palette.setColor(QPalette::PlaceholderText, QColor("#8E8E9E"));
+    palette.setColor(QPalette::Button, QColor("#2A2A32"));
+    palette.setColor(QPalette::ButtonText, QColor("#F4F4F6"));
     palette.setColor(QPalette::Highlight, QColor("#818CF8"));
-    palette.setColor(QPalette::HighlightedText, Qt::black);
+    palette.setColor(QPalette::HighlightedText, QColor("#0B0B10"));
+    palette.setColor(QPalette::Disabled, QPalette::Text, QColor("#6E6E7A"));
+    palette.setColor(QPalette::Disabled, QPalette::ButtonText, QColor("#6E6E7A"));
     app.setPalette(palette);
     QFile style(":/style.qss");
     if (style.open(QIODevice::ReadOnly))

@@ -38,8 +38,8 @@ public:
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(0);
         auto* body = new QVBoxLayout;
-        body->setContentsMargins(20, 19, 20, 19);
-        body->setSpacing(7);
+        body->setContentsMargins(18, 18, 18, 18);
+        body->setSpacing(6);
         body->addWidget(text("Update available", "sectionTitle"));
         body->addWidget(text(QString("Version %1 is available. You’re running %2.").arg(version, QString::fromLatin1(build::version)), "muted", true));
         layout->addLayout(body);
@@ -47,8 +47,8 @@ public:
         auto* footer = new QFrame;
         footer->setObjectName("updateFooter");
         auto* actions = new QHBoxLayout(footer);
-        actions->setContentsMargins(20, 9, 20, 9);
-        actions->setSpacing(8);
+        actions->setContentsMargins(18, 12, 18, 12);
+        actions->setSpacing(12);
         actions->addStretch();
         auto* github = button("Open on GitHub");
         github->setAutoDefault(false);

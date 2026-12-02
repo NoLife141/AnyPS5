@@ -39,6 +39,7 @@ endif()
 add_executable(anykyty-launcher WIN32
     native/main.cpp
     native/window.cpp
+    native/window_chrome.cpp
     native/jobs.cpp
     native/precook.cpp
     native/runstate.cpp
@@ -75,6 +76,11 @@ if(BUILD_TESTING)
     target_link_libraries(steps_view_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
     add_test(NAME steps_view_test COMMAND steps_view_test)
     set_tests_properties(steps_view_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_executable(window_chrome_test tests/window_chrome_test.cpp native/window_chrome.cpp)
+    target_include_directories(window_chrome_test PRIVATE native)
+    target_link_libraries(window_chrome_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+    add_test(NAME window_chrome_test COMMAND window_chrome_test)
+    set_tests_properties(window_chrome_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     set_tests_properties(precook_test PROPERTIES
         ENVIRONMENT "PRECOOK_FAKE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_tool.py;PRECOOK_AGENT=$<TARGET_FILE:anykyty-agent>"
         TIMEOUT 300)
