@@ -865,11 +865,33 @@ bool RenderContext::SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* 
 	return true;
 }
 
+static bool RecordSourceDisjoint(const ShaderStageRuntime& stage, uint64_t first, uint64_t bytes) {
+	const auto& program = stage.module->info;
+	if (program.has_address_writes || std::ranges::any_of(program.info.images, [](const auto& image) {
+		    return image.written || image.atomic;
+	    })) return false;
+	for (size_t i = 0; i < program.info.buffers.size(); ++i) {
+		const auto& resource = program.info.buffers[i];
+		if (resource.indirect_write_table) return false;
+		if (!resource.written && !resource.atomic) continue;
+		if (i >= stage.resources->buffers.size()) return false;
+		const auto output = DecodeNativeDescriptor<ShaderBufferResource>(stage.resources->buffers[i]);
+		if (!output.Base48() || !output.GetSize()) continue;
+		const auto size = std::max<uint64_t>(output.GetSize(), resource.max_byte_extent);
+		if (output.NumRecords() == UINT32_MAX || size > (uint64_t {256} << 20u)) return false;
+		const auto begin = Common::AlignDown(output.Base48(), uint64_t {256});
+		const auto covered = Common::AlignUp(output.Base48() + size, uint64_t {256}) - begin;
+		const auto table = reinterpret_cast<uintptr_t>(LibKernel::Memory::FindBackingPointer(first, bytes));
+		const auto dest = reinterpret_cast<uintptr_t>(LibKernel::Memory::FindBackingPointer(begin, covered));
+		if (!table || !dest || (table < dest + covered && dest < table + bytes)) return false;
+	}
+	return true;
+}
+
 bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans, BdaFullSyncCause* cause) {
 	constexpr uint64_t MaxBufferBytes = uint64_t {256} * 1024 * 1024;
 	constexpr uint64_t WaveRecords = 64;
 	constexpr uint64_t VectorAddressBytes = uint64_t {UINT32_MAX} + 16u;
-	RangeSet large_record_targets;
 	m_dma_spans.clear();
 	m_dma_sets.clear();
 	std::shared_lock lock(m_mapped_ranges_mutex);
@@ -1003,21 +1025,36 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 					continue;
 				}
 				const auto size = descriptor.GetSize();
-				if (size > MaxBufferBytes) {
-					if (!program.info.dma_bounded || descriptor.NumRecords() == UINT32_MAX ||
-					    !std::has_single_bit(table.stride) || (first & 3u) != 0u) {
-						return failed(BdaFullSyncReason::RecordTableLimit);
-					}
-					const auto base = descriptor.Base48();
-					const auto begin = Common::AlignDown(base, sizeof(uint32_t));
-					large_record_targets.Add(begin, base - begin + std::max(size, VectorAddressBytes));
-				} else {
+				if (size <= MaxBufferBytes) {
 					add(descriptor.Base48(), size);
+					continue;
 				}
+				if (stages.size() != 1 || program.stage != ShaderType::Compute || !program.info.dma_bounded ||
+				    program.info.dma_record_tables.size() != 1 || !program.info.dma_windows.empty() ||
+				    !program.info.dma_tables.empty() || !program.info.self_sized_buffers.empty() ||
+				    program.info.ray_query || program.info.bvh || !std::has_single_bit(table.stride) ||
+				    bytes % table.stride != 0 || (first & 3u) != 0u || table.buffer >= program.info.buffers.size() ||
+				    !program.info.buffers[table.buffer].scalar || !RecordSourceDisjoint(*stage, first, bytes)) {
+					return failed(BdaFullSyncReason::RecordTableLimit);
+				}
+				if (m_texture_cache.IsRegionGpuModified(first, bytes, true) ||
+				    m_command_scheduler.HasPendingGuestOperations(first, bytes)) return failed(BdaFullSyncReason::GpuWrittenTable);
+				RangeSet targets;
+				for (uint64_t at = table.offset; at + 12u <= bytes; at += table.stride) {
+					ShaderBufferResource entry {};
+					std::memcpy(entry.fields, reinterpret_cast<const void*>(first + at), 12);
+					if (entry.NumRecords() == UINT32_MAX) return failed(BdaFullSyncReason::RecordTableLimit);
+					if (entry.NumRecords() == 0) continue;
+					const auto base = entry.Base48();
+					const auto begin = Common::AlignDown(base, sizeof(uint32_t));
+					targets.Add(begin, base - begin + std::max(entry.GetSize(), VectorAddressBytes));
+				}
+				m_dma_spans.clear();
+				targets.ForEach([&](uint64_t begin, uint64_t end) { add(begin, end - begin); });
+				break;
 			}
 		}
 	}
-	large_record_targets.ForEach([&](uint64_t begin, uint64_t end) { add(begin, end - begin); });
 	for (const auto& [begin, end]: m_dma_spans) {
 		if (bind_spans) {
 			m_buffer_cache.RequestDeviceRange(begin, end - begin);

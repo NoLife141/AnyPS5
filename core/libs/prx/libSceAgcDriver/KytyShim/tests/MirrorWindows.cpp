@@ -1054,12 +1054,15 @@ const char* CheckTableReach(GraphicContext& graphics, uint64_t address, bool at_
 			constexpr uint32_t TableStride = 32;
 			constexpr uint32_t DescriptorOffset = 4;
 			constexpr uint32_t TargetRecords = (256u << 20u) / sizeof(uint32_t) + 1u;
-			const auto target = tables + 3 * block;
+			const auto target = tables + 4 * block;
 			const auto control = tables + block;
+			const auto mixed_control = tables + 3 * block;
 			const auto unmapped = Common::AlignUp(address + GuestBytes, block);
 			buffers.ForgetGuestMemory(target, block);
 			buffers.ForgetGuestMemory(control, block);
-			if (mirror->AnyRequested(target, block) || mirror->AnyRequested(control, block)) {
+			buffers.ForgetGuestMemory(mixed_control, block);
+			if (mirror->AnyRequested(target, block) || mirror->AnyRequested(control, block) ||
+			    mirror->AnyRequested(mixed_control, block)) {
 				return "the finite record target or its control block was already requested";
 			}
 			module.info.info.dma_record_reach.clear();
@@ -1068,6 +1071,8 @@ const char* CheckTableReach(GraphicContext& graphics, uint64_t address, bool at_
 			resources.buffers.push_back({.dwords = {static_cast<uint32_t>(header),
 			                                      static_cast<uint32_t>(header >> 32u) | (TableStride << 16u), 1u, 0u},
 			                             .dword_count = 4});
+			module.info.info.buffers.resize(1);
+			module.info.info.buffers.front().scalar = true;
 			vsharp(header + DescriptorOffset, target, sizeof(uint32_t), UINT32_MAX);
 			BdaFullSyncCause cause {};
 			if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}, &cause) ||
@@ -1075,10 +1080,29 @@ const char* CheckTableReach(GraphicContext& graphics, uint64_t address, bool at_
 				return "an unbounded record target did not require a full sync";
 			}
 			vsharp(header + DescriptorOffset, target, sizeof(uint32_t), TargetRecords);
+			module.info.info.buffers.front().written = true;
+			if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}, &cause)) {
+				return "a writable record source narrowed the mirror";
+			}
+			module.info.info.buffers.front().written = false;
+			scheduler.DeferOperation([] {}, header + DescriptorOffset, sizeof(uint32_t));
+			if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}, &cause) ||
+			    cause.reason != BdaFullSyncReason::GpuWrittenTable) {
+				return "a pending update to a record source narrowed the mirror";
+			}
+			Finish(scheduler);
 			if (!renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}) || !mirror->Requested(target, block) ||
 			    mirror->AnyRequested(control, block) || mirror->AnyRequested(unmapped, block)) {
 				return "a large finite record target did not request exactly its mapped, unimported blocks";
 			}
+			vsharp(header + DescriptorOffset, bare, sizeof(uint32_t), 1u);
+			vsharp(header + TableStride + DescriptorOffset, target, sizeof(uint32_t), TargetRecords);
+			resources.buffers.front().dwords[2] = 2;
+			if (!renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}) || !mirror->Requested(mixed_control, block) ||
+			    mirror->AnyRequested(control, block)) {
+				return "a small record preceding a large one missed its possible vector offsets";
+			}
+			resources.buffers.front().dwords[2] = 1;
 			const uint64_t declared_bytes = uint64_t {TargetRecords} * sizeof(uint32_t);
 			vsharp(header + DescriptorOffset, control - declared_bytes - block, sizeof(uint32_t), TargetRecords);
 			module.info.info.dma_record_tables.front().stride = 28;
