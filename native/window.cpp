@@ -337,7 +337,9 @@ struct Window::Impl
     QFrame* bannerCaption;
     QLabel* title;
     QLabel* identifiers;
+    QWidget* playGroup;
     QPushButton* play;
+    QPushButton* playMenu;
     QPushButton* prepare;
     QPushButton* closeGame;
     QPushButton* shadersLink;
@@ -697,12 +699,25 @@ struct Window::Impl
 
         auto* actions = new QHBoxLayout;
         actions->setSpacing(12);
-        play = action("Play", [this] { launch(selection()); }, "primary");
-        play->setMinimumWidth(132);
+        playGroup = new QWidget;
+        auto* playSplit = new QHBoxLayout(playGroup);
+        playSplit->setContentsMargins(0, 0, 0, 0);
+        playSplit->setSpacing(0);
+        play = action("Play", [this] { launch(selection()); }, "primarySplitMain");
+        play->setMinimumWidth(104);
+        playMenu = button(QString::fromUtf8("\u25BE"), "primarySplitMenu");
+        playMenu->setAccessibleName("More play options");
+        playMenu->setToolTip("More play options");
+        auto* playOptions = new QMenu(playMenu);
+        item(playOptions, "Play with live profiler", [this] { launch(selection(), true); });
+        playMenu->setMenu(playOptions);
+        playSplit->addWidget(play);
+        playSplit->addWidget(playMenu);
         prepare = action("Prepare runtime", [this] { prepareGameRuntime(selection()); }, "primary");
         closeGame = action("Close game", [this] { jobs.closeGame(); }, "primary");
         shadersLink = action("Shader preparation", [this] { openPage(1); });
-        for (auto* control : {play, prepare, closeGame, shadersLink})
+        actions->addWidget(playGroup);
+        for (auto* control : {prepare, closeGame, shadersLink})
             actions->addWidget(control);
         actions->addStretch();
         manage = button("Manage");
@@ -1003,7 +1018,7 @@ struct Window::Impl
             bannerCaption->style()->polish(bannerCaption);
         }
         const bool playing = selected && jobs.busy() && jobs.kind == "play" && jobs.gameId == selected->id;
-        play->setVisible(ready && !playing);
+        playGroup->setVisible(ready && !playing);
         closeGame->setVisible(playing);
         prepare->setVisible(selected && !ready && (!selected->source.isEmpty() || selected->assetMode == "tar"));
         if (selected) {
@@ -1041,7 +1056,7 @@ struct Window::Impl
         const bool idle = !busy();
         for (auto* control : {addGame, addFirst, runtimeSetup, clone})
             control->setEnabled(idle);
-        for (auto* control : {manage, play, prepare, cookOptions})
+        for (auto* control : {manage, play, playMenu, prepare, cookOptions})
             control->setEnabled(selected && idle);
         refresh->setEnabled(selected && QFileInfo(selected->binary()).isFile() && idle);
         openGame->setEnabled(selected && QFileInfo(selected->directory).isDir());
@@ -1386,14 +1401,55 @@ struct Window::Impl
 #endif
     }
 
-    void launch(Game entry)
+    void startLiveProfiler(const Runtime& runtime, const QString& profileDir)
+    {
+        const auto plan = liveProfilerCommand(runtime, profileDir);
+        if (!plan.error.isEmpty()) {
+            owner.statusBar()->showMessage(plan.error);
+            jobs.publish(plan.error);
+            return;
+        }
+        QDir().mkpath(profileDir);
+        auto* profiler = new QProcess;
+        profiler->setWorkingDirectory(plan.command.directory);
+        profiler->setProcessEnvironment(plan.command.environment);
+        profiler->setStandardInputFile(QProcess::nullDevice());
+        QPointer<QMainWindow> windowPtr(&owner);
+        QPointer<Jobs> jobsPtr(&jobs);
+        const auto reportError = [windowPtr, jobsPtr](const QString& message) {
+            if (windowPtr && windowPtr->statusBar())
+                windowPtr->statusBar()->showMessage(message);
+            if (jobsPtr)
+                jobsPtr->publish(message);
+        };
+        QObject::connect(profiler, &QProcess::errorOccurred, profiler, [profiler, reportError](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) {
+                reportError("Could not start live profiler: " + profiler->errorString());
+                profiler->deleteLater();
+            }
+        });
+        QObject::connect(profiler, &QProcess::finished, profiler, [profiler, reportError](int code, QProcess::ExitStatus status) {
+            if (code != 0 || status == QProcess::CrashExit) {
+                const auto errLines = QString::fromUtf8(profiler->readAllStandardError()).split('\n', Qt::SkipEmptyParts);
+                const auto detail = errLines.isEmpty()
+                    ? QString("Live profiler exited with code %1 (check that Python 3 with Tkinter is installed).").arg(code)
+                    : errLines.first().trimmed();
+                reportError(detail);
+            }
+            profiler->deleteLater();
+        });
+        profiler->start(plan.command.program, plan.command.arguments);
+    }
+
+    void launch(Game entry, bool liveProfiler = false)
     {
         requireIdle();
         if (!QFileInfo(entry.binary()).isFile())
             throw std::runtime_error("Prepare the game runtime before playing.");
         auto runtime = library.runtime;
-        withArchive(entry, [this, entry, runtime](const QString& mount) {
-            auto command = launchCommand(entry, runtime, mount);
+        const auto profileDir = liveProfiler ? frameProfileDirectory(entry) : QString();
+        withArchive(entry, [this, entry, runtime, liveProfiler, profileDir](const QString& mount) {
+            auto command = launchCommand(entry, runtime, mount, profileDir);
             auto* runner = runnerFor(&entry);
             const bool precooked = runner && !runner->playStamp().isEmpty();
             const bool audit = precooked && runner->auditPending();
@@ -1418,6 +1474,8 @@ struct Window::Impl
                 if (audit)
                     jobs.publish("Compile audit on for this session: step 9 checks it when the title exits.");
             }
+            if (liveProfiler)
+                startLiveProfiler(runtime, profileDir);
         });
     }
 

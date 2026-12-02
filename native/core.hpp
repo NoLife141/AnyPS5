@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QDateTime>
 #include <QJsonObject>
 #include <QList>
 #include <QMap>
@@ -120,13 +121,22 @@ struct Snapshot
     QList<Commit> commits;
 };
 
+struct LiveProfilerPlan
+{
+    Command command;
+    QString error;
+};
+
 using Write = std::function<void(const QString&)>;
 
 Metadata readMetadata(const QString& app0);
 QMap<QString, CacheFiles> cacheSummary(const Game& game);
 void validateGameEnvironment(const Game& game);
 QProcessEnvironment gameEnvironment(const Game& game, const Runtime& runtime);
-Command launchCommand(const Game& game, const Runtime& runtime, const QString& mountedApp0 = {});
+QString frameProfileDirectory(const Game& game, const QDateTime& when = QDateTime::currentDateTime());
+Command launchCommand(const Game& game, const Runtime& runtime, const QString& mountedApp0 = {}, const QString& frameProfileDir = {});
+LiveProfilerPlan liveProfilerCommand(const Runtime& runtime, const QString& profileDirectory,
+                                     const QProcessEnvironment& baseEnvironment = QProcessEnvironment::systemEnvironment());
 
 void prepareGame(const Game& game, const Runtime& runtime, const Write& write = {}, const QString& mountedApp0 = {});
 void refreshLibraries(const Game& game, const Runtime& runtime, const Write& write = {});

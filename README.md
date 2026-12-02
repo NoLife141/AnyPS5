@@ -52,6 +52,8 @@ The first start asks for two folders:
 
 Everything else has a default that Runtime setup and Edit game can change. The launcher keeps its library in `~/.local/share/AnyKyty/Launcher` on Linux (`$XDG_DATA_HOME` is honoured) and in `%LOCALAPPDATA%\AnyKyty\Launcher` on Windows; `--data-dir` or `ANYKYTY_LAUNCHER_HOME` choose another folder.
 
+On the Library page, the **Play** menu includes **Play with live profiler**, which sets `KYTY_FRAME_PROFILE` to a timestamped folder under `_FrameProfile` and opens `tools/frame-live.py` (requires Python 3 with Tkinter).
+
 ## Shader preparation
 
 The Shaders page runs the precook of [docs/user/PRECOOK.md](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/PRECOOK.md). By default it shows what a player needs, and nothing technical:

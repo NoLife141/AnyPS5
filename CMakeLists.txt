@@ -81,6 +81,10 @@ if(BUILD_TESTING)
     target_link_libraries(window_chrome_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
     add_test(NAME window_chrome_test COMMAND window_chrome_test)
     set_tests_properties(window_chrome_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_executable(live_profiler_test tests/live_profiler_test.cpp native/core.cpp native/precook.cpp native/shader_summary.cpp native/runstate.cpp)
+    target_include_directories(live_profiler_test PRIVATE native "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_link_libraries(live_profiler_test PRIVATE Qt6::Core Qt6::Test)
+    add_test(NAME live_profiler_test COMMAND live_profiler_test)
     set_tests_properties(precook_test PROPERTIES
         ENVIRONMENT "PRECOOK_FAKE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_tool.py;PRECOOK_AGENT=$<TARGET_FILE:anykyty-agent>"
         TIMEOUT 300)

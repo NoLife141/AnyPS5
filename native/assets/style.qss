@@ -108,27 +108,43 @@ QPushButton::menu-indicator {
   right: 8px;
 }
 
-QPushButton#primary {
+QPushButton#primary, QPushButton#primarySplitMain, QPushButton#primarySplitMenu {
   background: #818CF8;
   color: #0B0B10;
   border: 1px solid #818CF8;
   font-weight: 650;
 }
-QPushButton#primary:hover {
+QPushButton#primary:hover, QPushButton#primarySplitMain:hover, QPushButton#primarySplitMenu:hover {
   background: #939DF9;
   border-color: #939DF9;
 }
-QPushButton#primary:pressed {
+QPushButton#primary:pressed, QPushButton#primarySplitMain:pressed, QPushButton#primarySplitMenu:pressed {
   background: #6E7BF6;
   border-color: #6E7BF6;
 }
-QPushButton#primary:focus {
+QPushButton#primary:focus, QPushButton#primarySplitMain:focus, QPushButton#primarySplitMenu:focus {
   border-color: #F4F4F6;
 }
-QPushButton#primary:disabled {
+QPushButton#primary:disabled, QPushButton#primarySplitMain:disabled, QPushButton#primarySplitMenu:disabled {
   background: rgba(255, 255, 255, 0.06);
   color: #6E6E7A;
   border-color: rgba(255, 255, 255, 0.05);
+}
+QPushButton#primarySplitMain {
+  border-top-right-radius: 0px;
+  border-bottom-right-radius: 0px;
+  border-right: 1px solid rgba(11, 11, 16, 0.25);
+}
+QPushButton#primarySplitMenu {
+  border-top-left-radius: 0px;
+  border-bottom-left-radius: 0px;
+  border-left: 0;
+  padding: 6px 10px;
+  min-width: 14px;
+}
+QPushButton#primarySplitMenu::menu-indicator {
+  image: none;
+  width: 0px;
 }
 
 QDialogButtonBox {

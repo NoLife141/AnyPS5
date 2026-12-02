@@ -396,7 +396,14 @@ QProcessEnvironment gameEnvironment(const Game& game, const Runtime& runtime)
     return titleEnvironment(game, runtime);
 }
 
-Command launchCommand(const Game& game, const Runtime& runtime, const QString& mountedApp0)
+QString frameProfileDirectory(const Game& game, const QDateTime& when)
+{
+    if (game.directory.isEmpty())
+        return {};
+    return join(join(game.directory, u"_FrameProfile"_s), when.toString(u"yyyy-MM-dd_HH-mm-ss"_s));
+}
+
+Command launchCommand(const Game& game, const Runtime& runtime, const QString& mountedApp0, const QString& frameProfileDir)
 {
     const auto binary = requireFile(game.binary(), u"Game executable"_s);
     if (game.directory.isEmpty() || !QFileInfo(game.directory).isDir())
@@ -417,6 +424,8 @@ Command launchCommand(const Game& game, const Runtime& runtime, const QString& m
         env.insert(u"KYTY_PIPELINE_COMPILE_AUDIT"_s, u"1"_s);
         env.insert(u"KYTY_SHADER_VARIANT_LOG"_s, u"1"_s);
     }
+    if (!frameProfileDir.isEmpty())
+        env.insert(u"KYTY_FRAME_PROFILE"_s, frameProfileDir);
     return {binary, lines(game.arguments), game.directory, env};
 }
 
@@ -432,6 +441,44 @@ QString findTool(const QString& name, const QProcessEnvironment& environment)
 {
     return QStandardPaths::findExecutable(name, environment.value(u"PATH"_s).split(QDir::listSeparator(), Qt::SkipEmptyParts));
 }
+
+}
+
+LiveProfilerPlan liveProfilerCommand(const Runtime& runtime, const QString& profileDirectory,
+                                     const QProcessEnvironment& baseEnvironment)
+{
+    if (runtime.checkout.isEmpty())
+        return {{}, u"Live profiler unavailable: configure the AnyKyty source checkout in Runtime setup."_s};
+    const auto script = join(runtime.checkout, u"tools/frame-live.py"_s);
+    if (!QFileInfo(script).isFile())
+        return {{}, u"Live profiler unavailable: tools/frame-live.py was not found in the configured AnyKyty checkout."_s};
+
+    auto env = baseEnvironment;
+    auto extra = lines(runtime.toolPaths);
+    if (!extra.isEmpty()) {
+        QStringList path;
+        for (const auto& entry : extra) {
+            if (const auto folder = pathText(entry); !folder.isEmpty())
+                path.append(folder);
+        }
+        if (const auto current = env.value(u"PATH"_s); !current.isEmpty())
+            path.append(current);
+        env.insert(u"PATH"_s, path.join(QDir::listSeparator()));
+    }
+
+#ifdef Q_OS_WIN
+    const auto pythonName = u"python"_s;
+#else
+    const auto pythonName = u"python3"_s;
+#endif
+    const auto python = findTool(pythonName, env);
+    if (python.isEmpty())
+        return {{}, u"Live profiler unavailable: %1 was not found. Install Python 3 with Tkinter."_s.arg(pythonName)};
+
+    return {{python, {script, profileDirectory}, runtime.checkout, env}, {}};
+}
+
+namespace {
 
 ProcessResult execute(const Command& command, const Write& write = {}, int timeout = 0, const QString& outputFile = {})
 {
