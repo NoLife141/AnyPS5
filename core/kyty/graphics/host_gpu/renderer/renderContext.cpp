@@ -868,6 +868,7 @@ bool RenderContext::SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* 
 bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans, BdaFullSyncCause* cause) {
 	constexpr uint64_t MaxBufferBytes = uint64_t {256} * 1024 * 1024;
 	constexpr uint64_t WaveRecords = 64;
+	constexpr uint64_t VectorAddressBytes = uint64_t {UINT32_MAX} + 16u;
 	RangeSet large_record_targets;
 	m_dma_spans.clear();
 	m_dma_sets.clear();
@@ -1003,8 +1004,13 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 				}
 				const auto size = descriptor.GetSize();
 				if (size > MaxBufferBytes) {
-					if (descriptor.NumRecords() == UINT32_MAX) return failed(BdaFullSyncReason::RecordTableLimit);
-					large_record_targets.Add(descriptor.Base48(), size);
+					if (!program.info.dma_bounded || descriptor.NumRecords() == UINT32_MAX ||
+					    !std::has_single_bit(table.stride) || (first & 3u) != 0u) {
+						return failed(BdaFullSyncReason::RecordTableLimit);
+					}
+					const auto base = descriptor.Base48();
+					const auto begin = Common::AlignDown(base, sizeof(uint32_t));
+					large_record_targets.Add(begin, base - begin + std::max(size, VectorAddressBytes));
 				} else {
 					add(descriptor.Base48(), size);
 				}

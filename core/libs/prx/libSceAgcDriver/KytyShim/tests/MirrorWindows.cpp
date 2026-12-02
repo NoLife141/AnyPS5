@@ -1079,6 +1079,17 @@ const char* CheckTableReach(GraphicContext& graphics, uint64_t address, bool at_
 			    mirror->AnyRequested(control, block) || mirror->AnyRequested(unmapped, block)) {
 				return "a large finite record target did not request exactly its mapped, unimported blocks";
 			}
+			const uint64_t declared_bytes = uint64_t {TargetRecords} * sizeof(uint32_t);
+			vsharp(header + DescriptorOffset, control - declared_bytes - block, sizeof(uint32_t), TargetRecords);
+			module.info.info.dma_record_tables.front().stride = 28;
+			if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}, &cause) ||
+			    cause.reason != BdaFullSyncReason::RecordTableLimit) {
+				return "a wrapping record-table stride was treated as a bounded large target";
+			}
+			module.info.info.dma_record_tables.front().stride = TableStride;
+			if (!renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1}) || !mirror->Requested(control, block)) {
+				return "a large record target missed a vector offset beyond the declared record count";
+			}
 		}
 		return nullptr;
 	};
