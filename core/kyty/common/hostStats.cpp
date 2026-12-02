@@ -598,7 +598,7 @@ std::optional<SystemMemory> ReadSystemMemory() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	MEMORYSTATUSEX memory {};
 	memory.dwLength = sizeof(memory);
-	if (GlobalMemoryStatusEx(&memory)) return SystemMemory {memory.ullTotalPhys, memory.ullAvailPhys};
+	if (GlobalMemoryStatusEx(&memory)) return SystemMemory {memory.ullTotalPhys, memory.ullAvailPhys, memory.ullAvailPageFile};
 #elif defined(__APPLE__)
 	PlatformState state;
 	HostStats stats;

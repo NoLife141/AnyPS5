@@ -28,6 +28,9 @@ struct ManifestAdmissionSample {
 	uint64_t process   = 0;
 	double   busy_cpus = 0.0;
 	uint32_t cpus      = 0;
+	std::optional<uint64_t> commit_available {};
+
+	[[nodiscard]] uint64_t AvailableForJobs() const { return std::min(available, commit_available.value_or(available)); }
 };
 
 class ManifestAdmission {
@@ -286,7 +289,7 @@ public:
 	}
 
 	[[nodiscard]] int64_t Room() const {
-		return static_cast<int64_t>(m_sample.available) - static_cast<int64_t>(Reserve()) -
+		return static_cast<int64_t>(m_sample.AvailableForJobs()) - static_cast<int64_t>(Reserve()) -
 		       static_cast<int64_t>(Pending());
 	}
 
@@ -419,10 +422,11 @@ private:
 		const auto reserved       = other_reserved ? static_cast<int64_t>(m_reservation->bytes) : 0;
 		if (static_cast<int64_t>(estimate) + reserved <= Room()) return Refusal::None;
 		const auto waited = now - waiting_since;
-		const bool capped = estimate >= MaxDriverBytes() && m_sample.available >= LoneMargin;
+		const auto available = m_sample.AvailableForJobs();
+		const bool capped = estimate >= MaxDriverBytes() && available >= LoneMargin;
 		const auto margin = awaited && m_playing ? AwaitedMargin : LoneMargin;
-		if (m_jobs.empty() && !other_reserved && (estimate + margin <= m_sample.available ||
-		                                       (waited >= LoneWait && (estimate <= m_sample.available || capped || foreground)))) {
+		if (m_jobs.empty() && !other_reserved && (estimate + margin <= available ||
+		                                       (waited >= LoneWait && (estimate <= available || capped || foreground)))) {
 			return Refusal::None;
 		}
 		if (waited >= StarveWait && (!m_reservation || m_reservation->caller == caller)) {
