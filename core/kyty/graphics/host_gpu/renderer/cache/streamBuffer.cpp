@@ -512,8 +512,8 @@ void StreamBuffer::Commit() {
 	watch.tick        = tick;
 }
 
-StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment) {
-	if (const auto [mapped, offset] = Map(size, alignment); mapped != nullptr) {
+StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment, bool allow_wait) {
+	if (const auto [mapped, offset] = Map(size, alignment, allow_wait); mapped != nullptr) {
 		Commit();
 		return {this, mapped, offset, nullptr};
 	}
@@ -539,13 +539,13 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
 	}
 	while (requested_upper_bound > wait_bound && wait_cursor < *invalidation_mark) {
 		const auto& watch = watches[wait_cursor];
-		if (!Scheduler().IsFree(watch.tick) && !allow_wait) {
+		if (allow_wait) {
+			KYTY_FRAME_STAGE(Stream);
+			Scheduler().Wait(watch.tick);
+			if (Usage() == MemoryUsage::Download) Scheduler().WaitPriorityOperations(watch.tick);
+		} else if (!Scheduler().IsFree(watch.tick) ||
+		           (Usage() == MemoryUsage::Download && Scheduler().PriorityOperationsPendingThrough(watch.tick))) {
 			return false;
-		}
-		KYTY_FRAME_STAGE(Stream);
-		Scheduler().Wait(watch.tick);
-		if (Usage() == MemoryUsage::Download) {
-			Scheduler().WaitPriorityOperations(watch.tick);
 		}
 		wait_bound = watch.upper_bound;
 		++wait_cursor;
