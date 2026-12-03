@@ -89,7 +89,7 @@ void PipelineCache::LogSrtWalkers(std::string_view when) const {
 }
 
 void PipelineCache::WarmUp(const std::filesystem::path& path,
-                           [[maybe_unused]] bool driver_cache_restored) {
+                           [[maybe_unused]] bool driver_cache_restored, [[maybe_unused]] StoreWarmup store_warmup) {
 	AssumeProgramsConfined();
 	if (path.empty()) {
 		return;
@@ -145,6 +145,20 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 		m_store.Open(store_path, header, kept);
 		if (kept > 0) m_store.SeedSeenPrograms(RestoredProgramKeys());
 	}
+#if defined(ANYPS5_KYTY)
+	const char* on_demand = std::getenv("KYTY_PIPELINE_RESTORE_ON_DEMAND");
+	if (store_warmup == StoreWarmup::Configured && on_demand != nullptr && std::string_view(on_demand) == "1" &&
+	    !Config::PipelineManifestEnabled() && !m_graphics.precache_rebuild_vulkan) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: restored {} shader-store bytes for on-demand pipelines, deferred {} graphics layouts\n",
+		    kept, m_graphics_pipelines.size() + m_native_graphics_pipelines.size()));
+		for (const auto& key: m_graphics_pipelines | std::views::keys) m_restored_graphics_records.insert(key);
+		for (const auto& key: m_native_graphics_pipelines | std::views::keys) m_restored_native_graphics_records.insert(key);
+		m_graphics_pipelines.clear();
+		m_native_graphics_pipelines.clear();
+		return;
+	}
+#endif
 	WarmUpNativePipelines();
 	const auto modules = MapModules();
 #if defined(ANYPS5_KYTY)

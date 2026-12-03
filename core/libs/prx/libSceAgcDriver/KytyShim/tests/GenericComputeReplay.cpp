@@ -1199,6 +1199,7 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
 }
 
 int warmupRelease(const std::filesystem::path& tool, const std::filesystem::path& root) {
+    setVariable("KYTY_PIPELINE_RESTORE_ON_DEMAND", "0");
     setVariable("KYTY_PIPELINE_MANIFEST", "0");
     setVariable("KYTY_RECORD_PIPELINE_MANIFEST", "0");
     setVariable("ANYPS5_NO_SHADER_CACHE", "0");
@@ -1238,6 +1239,14 @@ int warmupRelease(const std::filesystem::path& tool, const std::filesystem::path
     const auto kept = run("keep");
     require(kept.completed && kept.dump == seed.dump && kept.log.find(Released) == std::string::npos,
             "with KYTY_PIPELINE_WARMUP_RELEASE=0 the warm replay released pipelines or changed its output", kept);
+    setVariable("KYTY_PIPELINE_RESTORE_ON_DEMAND", "1");
+    const auto deferred = run("on-demand");
+    require(deferred.completed && deferred.dump == seed.dump &&
+                deferred.log.find(" shader-store bytes for on-demand pipelines") != std::string::npos &&
+                deferred.log.find(" restored 0 shader-store bytes for on-demand pipelines") == std::string::npos &&
+                deferred.log.find(Released) == std::string::npos,
+            "restoring shader records on demand changed the replay output or failed to restore the store", deferred);
+
 
     if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
         std::filesystem::remove_all(root);

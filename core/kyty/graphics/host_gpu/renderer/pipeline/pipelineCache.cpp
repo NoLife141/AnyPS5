@@ -2472,7 +2472,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
                              const std::filesystem::path&           shader_store, bool compile_compute_pipelines,
-                             size_t large_manifest_workers, size_t manifest_workers, PipelineRetention retention)
+                             size_t large_manifest_workers, size_t manifest_workers, PipelineRetention retention,
+                             StoreWarmup store_warmup)
     : m_graphics(graphics), m_image_heap(image_heap), m_compile_compute_pipelines(compile_compute_pipelines),
       m_large_manifest_workers(large_manifest_workers), m_manifest_workers(manifest_workers), m_retention(retention),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
@@ -2494,9 +2495,9 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 #endif
 	if (Config::PipelineManifestRecord() && !shader_store.empty()) {
 		PipelineCacheLog("Shader cache: not used while the pipeline manifest records");
-		WarmUp({}, driver_cache_restored);
+		WarmUp({}, driver_cache_restored, store_warmup);
 	} else {
-		WarmUp(shader_store, driver_cache_restored);
+		WarmUp(shader_store, driver_cache_restored, store_warmup);
 	}
 	OpenManifest();
 	WarmSrtWalkers();

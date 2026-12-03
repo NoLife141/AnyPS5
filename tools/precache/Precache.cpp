@@ -720,7 +720,7 @@ static int PrecacheMain(int argc, char** argv) {
 		DescriptorHeap descriptors(graphics, timeline);
 		std::fprintf(stderr, "kyty_precache: run-time image tables: %u sampled images per dispatch\n", graphics.runtime_table_limit);
 		PipelineCache cache(graphics, &heap, shader_store, !modules_only && !compute_key_probe,
-		                    g_jobs_limit, workers, PipelineRetention::ReleaseSaved);
+		                    g_jobs_limit, workers, PipelineRetention::ReleaseSaved, PipelineCache::StoreWarmup::Eager);
 		std::fprintf(stderr, "kyty_precache: WarmUp done after %.1f s\n",
 		             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 		Common::HostStatsSampler stats;

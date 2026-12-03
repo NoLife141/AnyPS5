@@ -533,10 +533,12 @@ enum class PipelineRetention : uint8_t {
 
 class PipelineCache {
 public:
+	enum class StoreWarmup { Configured, Eager };
+
 	PipelineCache(GraphicContext& graphics, ShaderRecompiler::IR::ImageHeapSource* image_heap,
 	              const std::filesystem::path& shader_store = {}, bool compile_compute_pipelines = true,
 	              size_t large_manifest_workers = 4, size_t manifest_workers = 0,
-	              PipelineRetention retention = PipelineRetention::Keep);
+	              PipelineRetention retention = PipelineRetention::Keep, StoreWarmup store_warmup = StoreWarmup::Configured);
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
 	void Save();
@@ -801,6 +803,8 @@ private:
 	uint64_t                      m_driver_cache_saved_hash = 0;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_native_graphics_pipelines;
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_restored_graphics_records;
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_restored_native_graphics_records;
 	struct ForegroundPipeline {
 		Pipeline    pipeline;
 		const char* route                = nullptr;
@@ -1205,7 +1209,7 @@ private:
 	void PostDueDriverCache(bool force = false);
 	void WriteDriverCache(bool checkpoint);
 
-	void WarmUp(const std::filesystem::path& path, bool driver_cache_restored);
+	void WarmUp(const std::filesystem::path& path, bool driver_cache_restored, StoreWarmup store_warmup);
 	void WarmUpNativePipelines() KYTY_REQUIRES(m_program_lock);
 	void CollectDeferredWalkers() KYTY_REQUIRES(m_program_lock);
 	void WarmSrtWalkers();

@@ -1512,8 +1512,12 @@ add_test(NAME kyty_shim_restored_graphics_wait COMMAND kyty_shim_depth_target_al
 set_tests_properties(kyty_shim_restored_graphics_wait PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
         ENVIRONMENT "KYTY_PIPELINE_MANIFEST=1"
         PASS_REGULAR_EXPRESSION "kyty_shim_restored_graphics_wait: ok")
+add_test(NAME kyty_shim_on_demand_graphics_store COMMAND kyty_shim_depth_target_alias_tests $<TARGET_FILE:agc_frame_replay> --on-demand)
+set_tests_properties(kyty_shim_on_demand_graphics_store PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+        ENVIRONMENT "KYTY_PIPELINE_MANIFEST=0;KYTY_RECORD_PIPELINE_MANIFEST=0;KYTY_PIPELINE_RESTORE_ON_DEMAND=1;ANYPS5_NO_SHADER_CACHE=0"
+        PASS_REGULAR_EXPRESSION "kyty_shim_on_demand_graphics_store: ok")
 if(WIN32)
-    set_property(TEST kyty_shim_depth_target_alias kyty_shim_restored_graphics_wait APPEND PROPERTY
+    set_property(TEST kyty_shim_depth_target_alias kyty_shim_restored_graphics_wait kyty_shim_on_demand_graphics_store APPEND PROPERTY
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
 endif()
 
