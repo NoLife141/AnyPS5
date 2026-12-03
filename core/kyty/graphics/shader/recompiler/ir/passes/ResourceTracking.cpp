@@ -4939,11 +4939,26 @@ private:
 		const bool write = AddressOpcodeInfoOf(inst.GetOpcode()).access == AddressAccess::Write;
 		auto& windows = write ? m_write_windows : m_info.dma_windows;
 		constexpr uint64_t MaxAccessBytes = 16;
-		constexpr uint64_t MaxWindowBytes = 16u << 20u;
 		const auto* handle = inst.Arg(0).Resolve().TryInstruction();
-		uint32_t    reg    = 0;
-		if (memory.address_is_full || inst.NumArgs() < 2u || handle == nullptr ||
-		    !UserDataBasePair(*handle, reg)) {
+		uint32_t reg = 0;
+		bool flattened_srt = false;
+		const bool split_address = !memory.address_is_full && inst.NumArgs() >= 2u && handle != nullptr;
+		const bool user_base = split_address && UserDataBasePair(*handle, reg);
+		if (split_address && !user_base && !write && memory.kind == ResourceKind::Global && inst.NumArgs() == 4u &&
+		    handle->GetOpcode() == ValueOpcode::GetAddressResource && handle->NumArgs() == 2u) {
+			const auto active = inst.Arg(3);
+			const auto srt_slot = [&](Value value, uint32_t& slot) {
+				const auto* read = ActiveValue(value, active).TryInstruction();
+				if (read == nullptr || read->GetOpcode() != ValueOpcode::ReadConst || read->NumArgs() < 2u) return false;
+				const auto* srt = read->Arg(0).Resolve().TryInstruction();
+				return srt != nullptr && srt->GetOpcode() == ValueOpcode::GetSrtResource &&
+				       ImmediateU32(read->Arg(1), slot) && slot < m_program.srt_reads.size();
+			};
+			uint32_t high = 0;
+			flattened_srt = srt_slot(handle->Arg(0), reg) && srt_slot(handle->Arg(1), high) &&
+			                reg != UINT32_MAX && high == reg + 1;
+		}
+		if (!user_base && !flattened_srt) {
 			if (!write) {
 				NoteUnbounded(InReach(m_decoded.record_reach.read_pcs, inst.Flags<MemoryFlags>().pc) ||
 				              InBvhReach(inst.Flags<MemoryFlags>().pc) || NoteHitDerivedRead(inst, memory));
@@ -4951,7 +4966,7 @@ private:
 			return false;
 		}
 		const auto bits = PossibleU32Bits(inst.Arg(1));
-		if (bits >= MaxWindowBytes) {
+		if (!flattened_srt && bits >= ShaderInfo::DmaWindow::MaxDirectBytes) {
 			if (!write) NoteUnbounded();
 			return false;
 		}
@@ -4960,13 +4975,13 @@ private:
 		const auto last      = static_cast<uint64_t>(std::max<int64_t>(immediate, 0)) + bits +
 		                       MaxAccessBytes;
 		for (auto& window: windows) {
-			if (window.base_register == reg) {
+			if (window.base_register == reg && window.flattened_srt == flattened_srt) {
 				window.first = std::min(window.first, first);
 				window.last  = std::max(window.last, last);
 				return true;
 			}
 		}
-		windows.push_back({reg, first, last});
+		windows.push_back({reg, first, last, flattened_srt});
 		return true;
 	}
 

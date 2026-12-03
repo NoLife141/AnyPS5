@@ -796,9 +796,12 @@ struct ShaderInfo {
 	std::vector<std::array<uint32_t, 2>> dma_base_registers;
 	std::vector<std::array<uint32_t, 2>> vsharp_base_registers;
 	struct DmaWindow {
+		static constexpr uint64_t MaxDirectBytes = 16u << 20u;
+
 		uint32_t base_register = 0;
 		int64_t  first         = 0;
 		uint64_t last          = 0;
+		bool     flattened_srt = false;
 
 		bool operator==(const DmaWindow& other) const = default;
 	};

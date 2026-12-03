@@ -818,6 +818,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 #endif
 	for (auto& snapshot: resources) {
 		snapshot.gpu_flat_loads.clear();
+		snapshot.flattened_srt_gpu_patched = false;
 	}
 	auto& checked = m_checked;
 	for (const auto& load: m_flat_loads) {

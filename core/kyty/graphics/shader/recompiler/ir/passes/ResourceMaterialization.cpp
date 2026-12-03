@@ -6468,6 +6468,7 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 		aligned->specialization_reads = snapshot.specialization_reads;
 		aligned->uniform_fill         = snapshot.uniform_fill;
 		aligned->gpu_flat_loads       = snapshot.gpu_flat_loads;
+		aligned->flattened_srt_gpu_patched = snapshot.flattened_srt_gpu_patched;
 	}
 	return true;
 }

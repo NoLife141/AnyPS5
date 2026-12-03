@@ -69,6 +69,7 @@ struct ResourceSnapshot {
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;
 	mutable std::vector<GpuFlatLoad> gpu_flat_loads;
+	mutable bool                 flattened_srt_gpu_patched = false;
 };
 
 }

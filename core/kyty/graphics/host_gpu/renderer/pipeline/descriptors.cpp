@@ -4919,6 +4919,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		if (!snapshot.gpu_flat_loads.empty()) {
 			CopyGpuFlatLoads(m_context, prepared.flattened_srt, snapshot.gpu_flat_loads,
 			                 ShaderPipelineStages(NativeShaderStage(program.stage)));
+			snapshot.flattened_srt_gpu_patched = true;
 			snapshot.gpu_flat_loads.clear();
 		}
 		if (layout.flattened_srt_uniform_index != UINT32_MAX) {
