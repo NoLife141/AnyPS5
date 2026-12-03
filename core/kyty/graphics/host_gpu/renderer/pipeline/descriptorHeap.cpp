@@ -368,11 +368,16 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	}
 
 	RetireCurrentPool();
-	if (!m_master_semaphore.IsFree(m_pending_pools.front().second)) {
-		m_master_semaphore.Refresh();
-	}
+	auto completed = m_master_semaphore.KnownGpuTick();
+	bool refreshed = false;
 	auto reusable = m_pending_pools.end();
-	for (auto it = m_pending_pools.begin(); it != m_pending_pools.end() && m_master_semaphore.IsFree(it->second); ++it) {
+	for (auto it = m_pending_pools.begin(); it != m_pending_pools.end(); ++it) {
+		if (it->second > completed && !refreshed) {
+			m_master_semaphore.Refresh();
+			completed = m_master_semaphore.KnownGpuTick();
+			refreshed = true;
+		}
+		if (it->second > completed) break;
 		if (Holds(it->first.sizes, needs)) {
 			reusable = it;
 			break;
