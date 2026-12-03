@@ -78,6 +78,7 @@ struct HeapTrim {
 struct SystemMemory {
 	uint64_t total;
 	uint64_t available;
+	std::optional<uint64_t> commit_available {};
 };
 
 [[nodiscard]] std::optional<SystemMemory> ReadSystemMemory();

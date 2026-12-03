@@ -197,6 +197,41 @@ void MemoryAdmission() {
 	      "a closed admission takes no new work");
 }
 
+void CommitLimitedAdmission() {
+	constexpr auto MiB = ManifestAdmission::MiB;
+	constexpr auto GiB = ManifestAdmission::GiB;
+	constexpr size_t Words = 150'000;
+	const auto now = ManifestAdmission::Clock::time_point {};
+	const auto caller = std::this_thread::get_id();
+	ManifestAdmission admission(2, nullptr);
+	ManifestAdmissionSample sample {.total = 32 * GiB, .available = 3840 * MiB, .process = GiB, .cpus = 8};
+	admission.Sample(now, sample);
+	const auto physical = admission.Admit(now, Words, true, caller, now);
+	Check(physical.has_value(), "a lone driver job fits the available physical memory");
+	if (physical) admission.Finish(*physical);
+	sample.commit_available = 1424 * MiB;
+	admission.Sample(now, sample);
+	const auto limited = admission.Admit(now, Words, true, caller, now);
+	Check(!limited && admission.LastRefusal() == ManifestAdmission::Refusal::Memory,
+	      "limited commit headroom defers the driver job despite available physical RAM");
+	if (limited) admission.Finish(*limited);
+	sample.commit_available = 0;
+	sample.available = 24 * GiB;
+	admission.Sample(now, sample);
+	const auto exhausted = admission.Admit(now, Words, true, caller, now);
+	Check(!exhausted, "a known zero commit budget defers speculative work");
+	if (exhausted) admission.Finish(*exhausted);
+	sample.commit_available = 32 * GiB;
+	sample.available = MiB;
+	admission.Sample(now, sample);
+	Check(!admission.Admit(now, Words, true, caller, now), "commit headroom does not relax physical memory pressure");
+	sample.available = 24 * GiB;
+	admission.Sample(now, sample);
+	const auto recovered = admission.Admit(now, Words, true, caller, now);
+	Check(recovered.has_value(), "normal admission resumes when physical and commit headroom recover");
+	if (recovered) admission.Finish(*recovered);
+}
+
 void AwaitedDriverAdmission() {
 	constexpr size_t Words = 75'000;
 	const auto now = ManifestAdmission::Clock::time_point {};
@@ -900,6 +935,7 @@ int main() {
 	VideoWait();
 	AdmissionSettings();
 	MemoryAdmission();
+	CommitLimitedAdmission();
 	AwaitedDriverAdmission();
 	TitleJobsDoNotWaitForStartupJobs();
 	DriverCompilationsCappedWhileTitleRuns();

@@ -171,7 +171,7 @@ uint64_t ProcessResidentBytes() {
 std::optional<ManifestAdmissionSample> ReadAdmissionSample(ManifestCpuCounters& counters, std::chrono::steady_clock::time_point now) {
 	const auto memory = Common::ReadSystemMemory();
 	if (!memory) return std::nullopt;
-	ManifestAdmissionSample sample {.total = memory->total, .available = memory->available};
+	ManifestAdmissionSample sample {.total = memory->total, .available = memory->available, .commit_available = memory->commit_available};
 #if defined(__linux__)
 	sample.process = ProcessResidentBytes();
 	ReadCpuBusy(counters, now);
