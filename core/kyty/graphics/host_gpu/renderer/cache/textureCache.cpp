@@ -5287,7 +5287,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	MaterializeHtileClear(id);
 	const auto range = image.info.data;
 	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
+	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4), false);
 	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
 		return false;
 	}

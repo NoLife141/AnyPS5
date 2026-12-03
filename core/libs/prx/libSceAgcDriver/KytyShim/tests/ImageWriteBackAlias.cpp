@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <semaphore>
 #include <utility>
 #include <vector>
 
@@ -848,7 +850,25 @@ const char* CheckWriteBackRefreshesBufferCopy(GraphicContext& graphics, uint64_t
 	const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
 	native.clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal, &clear, 1, &range);
 	textures.MarkGpuWritten(id);
+	auto& ring = buffers.GetUtilityBuffer(MemoryUsage::Download);
+	const auto prior = ring.MapDownload(ring.Size(), 4);
+	if (prior.buffer != &ring) return "the initial readback did not reserve the download ring";
+	constexpr uint32_t Marker = 0x1a3b5c7du;
+	std::memcpy(prior.mapped, &Marker, sizeof(Marker));
+	std::binary_semaphore started {0};
+	std::binary_semaphore queued_next {0};
+	bool timed_out = false;
+	uint32_t held_value = 0;
+	const auto previous_tick = scheduler.CurrentTick();
+	scheduler.DeferPriorityOperation([&] {
+		started.release();
+		timed_out = !queued_next.try_acquire_for(std::chrono::seconds(1));
+		std::memcpy(&held_value, prior.mapped, sizeof(held_value));
+	}, address + CoverBytes - 4u, sizeof(Marker));
+	scheduler.Wait(previous_tick);
+	started.acquire();
 	const bool queued = TextureCacheTestAccess::QueueDownload(textures, id);
+	queued_next.release();
 	const auto tick = scheduler.CurrentTick();
 	scheduler.Wait(tick);
 	scheduler.WaitPriorityOperations(tick);
@@ -861,6 +881,7 @@ const char* CheckWriteBackRefreshesBufferCopy(GraphicContext& graphics, uint64_t
 	scheduler.Wait(last);
 	scheduler.WaitPriorityOperations(last);
 	(void)buffers.DropFreedRange(address, CoverBytes);
+	if (timed_out || held_value != Marker) return "image download waited for or overwrote a host-owned ring range";
 	if (!clean) return "the buffer read did not leave the image pages clean";
 	if (!queued) return "the second image write-back was not queued";
 	if (!invalidated) return "the image write-back left the pages of an older buffer copy clean";
